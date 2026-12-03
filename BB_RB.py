@@ -5460,16 +5460,46 @@ class App(tk.Tk):
         remove_tiktok_lite = bool(self.var_lite.get())
         remove_tiktok_pro = bool(self.var_pro.get())
 
-        for udid in udids:
-            if not self._begin_operation(udid, "backup"):
-                continue
-            reserved_name = names_by_udid.get(udid)
-            threading.Thread(
-                target=self._backup_worker,
-                args=(udid, target_root, reserved_name, remove_tiktok, remove_tiktok_lite),
-                kwargs={"operation_reserved": True, "remove_tiktok_pro": remove_tiktok_pro},
-                daemon=True,
-            ).start()
+        jobs = [udid for udid in udids if self._begin_operation(udid, "backup")]
+        total = remaining = len(jobs)
+        successful = 0
+
+        def finish_backup(succeeded):
+            nonlocal remaining, successful
+            with self.lock:
+                successful += int(succeeded)
+                remaining -= 1
+                if remaining:
+                    return
+
+            if successful == total:
+                message = f"🔔 ĐÃ BACKUP XONG {successful}/{total} MÁY – CÓ THỂ TIẾP TỤC CÔNG VIỆC."
+            else:
+                message = (
+                    f"🔔 ĐỢT BACKUP KẾT THÚC – ĐÃ SAO LƯU {successful}/{total} MÁY. "
+                    f"Kiểm tra {total - successful} máy chưa sao lưu được."
+                )
+            self.log("SYSTEM", message, is_warn=True)
+
+        def run_backup(udid):
+            succeeded = False
+            try:
+                succeeded = self._backup_worker(
+                    udid, target_root, names_by_udid.get(udid), remove_tiktok, remove_tiktok_lite,
+                    operation_reserved=True, remove_tiktok_pro=remove_tiktok_pro,
+                )
+            except Exception as exc:
+                self.log(udid, f"Lỗi Backup: {exc}", is_err=True)
+            finally:
+                finish_backup(succeeded)
+
+        for udid in jobs:
+            try:
+                threading.Thread(target=run_backup, args=(udid,), daemon=True).start()
+            except RuntimeError as exc:
+                self.operations.end(udid, "backup")
+                self.log(udid, f"Không thể bắt đầu Backup: {exc}", is_err=True)
+                finish_backup(False)
 
     def _reserve_backup_names(self, target_root, udids):
         names_by_udid = {}
@@ -5515,16 +5545,19 @@ class App(tk.Tk):
         with self.lock:
             self.active_backups.add(udid)
             active_count = len(self.active_backups)
-        self._set_mascot_state("backup", count=active_count)
-        row = self.rows.get(udid)
-        if not SEMAPHORE.acquire(timeout=1):
-            if row: row.push_step("Đang chờ slot...")
-            SEMAPHORE.acquire()
+        slot_held = False
         backup_job = None
         try:
+            self._set_mascot_state("backup", count=active_count)
+            row = self.rows.get(udid)
+            if not SEMAPHORE.acquire(timeout=1):
+                if row: row.push_step("Đang chờ slot...")
+                SEMAPHORE.acquire()
+            slot_held = True
+
             if not pair_validate(udid, log_fn=lambda s, **_: self.log(udid, s)):
                 if row: row.push_step("Lỗi Pair")
-                return
+                return False
 
             if row:
                 row.push_step("Đang Sao Lưu")
@@ -5579,8 +5612,10 @@ class App(tk.Tk):
 
                 if remove_tiktok_pro:
                     uninstall_app_any(udid, BIDS_TIKTOK_PRO, "TikTok Pro", row, lambda s, is_err=False: self.log(udid, s, is_err=is_err))
-            else:
-                if row: row.push_step("Lỗi Backup")
+                return True
+
+            if row: row.push_step("Lỗi Backup")
+            return False
         finally:
             if backup_job is not None:
                 try:
@@ -5589,7 +5624,8 @@ class App(tk.Tk):
                     self.log(udid, f"Lỗi dọn staging backup: {e}", is_err=True)
             with self.lock:
                 self.active_backups.discard(udid)
-            SEMAPHORE.release()
+            if slot_held:
+                SEMAPHORE.release()
             if operation_reserved:
                 self.operations.end(udid, "backup")
 

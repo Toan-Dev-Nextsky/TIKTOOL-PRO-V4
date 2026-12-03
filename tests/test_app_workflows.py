@@ -97,6 +97,43 @@ class ProcessWrapperTests(unittest.TestCase):
 
 
 class BackupWorkflowTests(unittest.TestCase):
+    def test_batch_logs_one_yellow_summary_after_all_devices_finish(self):
+        first_udid, last_udid = "BACKUP-FIRST", "BACKUP-LAST"
+        for last_succeeds in (True, False):
+            with self.subTest(last_succeeds=last_succeeds), tempfile.TemporaryDirectory() as target:
+                app = make_worker_app()
+                app.operations = BB_RB.OperationRegistry()
+                app.var_pro = _Value(False)
+                app.lbl_path_gen = types.SimpleNamespace(cget=lambda _key: target)
+                app._require_license = lambda: True
+                app._available_udids = lambda: [first_udid, last_udid]
+                app._save_settings_from_ui = lambda: None
+                app._reserve_backup_names = lambda *_args: {first_udid: "1_iPhone", last_udid: "2_iPhone"}
+                app._build_info = lambda _udid: {"name": "iPhone"}
+                app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
+                app._backup_worker = types.MethodType(BB_RB.App._backup_worker, app)
+
+                def backup_stream(command, on_line):
+                    udid = command[2]
+                    if udid == last_udid:
+                        self.assertFalse(any(flags.get("is_warn") for _, flags in app.messages))
+                        if not last_succeeds:
+                            return 1, ["Backup failed"]
+                    make_backup(command[-1], name=udid, udid=udid)
+                    return 0, []
+
+                with patch.object(BB_RB.threading, "Thread", _ImmediateThread), patch.object(
+                    BB_RB, "pair_validate", return_value=True
+                ), patch.object(BB_RB, "run_stream", side_effect=backup_stream):
+                    BB_RB.App.start_backup_all(app)
+
+                alerts = [args for args, flags in app.messages if flags.get("is_warn")]
+                self.assertEqual(1, len(alerts))
+                self.assertEqual(alerts[0], app.messages[-1][0])
+                self.assertEqual("SYSTEM", alerts[0][0])
+                self.assertIn("ĐÃ BACKUP XONG 2/2 MÁY" if last_succeeds else "ĐÃ SAO LƯU 1/2 MÁY", alerts[0][1])
+                self.assertEqual({}, app.operations.snapshot())
+
     def test_failed_backup_does_not_delete_preexisting_udid_directory(self):
         """Catches failed-job cleanup deleting a valuable previous backup."""
         with tempfile.TemporaryDirectory() as target:
