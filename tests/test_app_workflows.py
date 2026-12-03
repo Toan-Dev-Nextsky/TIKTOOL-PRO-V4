@@ -1089,7 +1089,7 @@ class PipelineTruthTests(unittest.TestCase):
         app._post_ui = lambda callback, *args, **kwargs: None
 
         with patch.object(BB_RB, "_ios_usable", return_value=(True, "ios.exe")):
-            result = BB_RB.App._push_webclip_all(app, "Test", "https://example.com")
+            result = BB_RB.App._push_webclip_all(app, (("Test", "https://example.com"),))
 
         self.assertFalse(result)
 
@@ -1371,16 +1371,17 @@ class AutoActivateBatchTests(unittest.TestCase):
         calls = []
         pushed = []
         app._batch_activate_worker = lambda *args, **kwargs: calls.append((args, kwargs))
-        app._push_webclip_profile = lambda udid, url, label: pushed.append((udid, url, label)) or True
+        app._push_webclip_profile = lambda udid, webclips: pushed.append((udid, webclips)) or True
+        webclips = (("LINKM.SITE", "https://linkm.site/"), ("EXAMPLE.COM", "https://example.com/"))
 
         with patch.object(BB_RB.time, "sleep"), patch.object(
             BB_RB, "ideviceinfo_k", return_value="iPhone"
         ), patch.object(BB_RB, "pair_validate", return_value=True):
             app._auto_activate_launch(
-                "u1", False, "ja_JP|ja", True, True, "https://linkm.site/", "LINKM.SITE"
+                "u1", False, "ja_JP|ja", True, webclips,
             )
 
-        self.assertEqual([("u1", "https://linkm.site/", "LINKM.SITE")], pushed)
+        self.assertEqual([("u1", webclips)], pushed)
         self.assertEqual(["u1"], [args[0] for args, _ in calls])
         self.assertEqual("activate", calls[0][0][4])
         self.assertEqual({"u1": "activate"}, app.operations.snapshot())
@@ -1391,13 +1392,13 @@ class AutoActivateBatchTests(unittest.TestCase):
         app.operations.begin("u1", "auto_activate")
         calls = []
         app._batch_activate_worker = lambda *args, **kwargs: calls.append((args, kwargs))
-        app._push_webclip_profile = lambda udid, url, label: False
+        app._push_webclip_profile = lambda udid, webclips: False
 
         with patch.object(BB_RB.time, "sleep"), patch.object(
             BB_RB, "ideviceinfo_k", return_value="iPhone"
         ), patch.object(BB_RB, "pair_validate", return_value=True):
             app._auto_activate_launch(
-                "u1", False, "ja_JP|ja", True, True, "https://linkm.site/", "LINKM.SITE"
+                "u1", False, "ja_JP|ja", True, (("LINKM.SITE", "https://linkm.site/"),),
             )
 
         self.assertEqual(["u1"], [args[0] for args, _ in calls])
@@ -1408,9 +1409,8 @@ class AutoActivateBatchTests(unittest.TestCase):
         app.operations.begin("u1", "auto_activate")
         launches = []
         app._auto_activate_launch = lambda *args, **kwargs: launches.append(args)
-        BB_RB.App._queue_auto_activate(
-            app, "u1", True, "ja_JP|ja", True, True, "https://linkm.site/", "LINKM.SITE"
-        )
+        webclips = (("LINKM.SITE", "https://linkm.site/"), ("EXAMPLE.COM", "https://example.com/"))
+        BB_RB.App._queue_auto_activate(app, "u1", True, "ja_JP|ja", True, webclips)
         jobs = list(app.auto_activate_queue)
         app.auto_activate_queue.clear()
 
@@ -1422,7 +1422,7 @@ class AutoActivateBatchTests(unittest.TestCase):
             BB_RB.App._run_auto_activate_batch(app, jobs)
 
         self.assertEqual(
-            [("u1", True, "ja_JP|ja", True, True, "https://linkm.site/", "LINKM.SITE")],
+            [("u1", True, "ja_JP|ja", True, webclips, False)],
             launches,
         )
 
@@ -2228,16 +2228,24 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         )
         app._available_udids = types.MethodType(BB_RB.App._available_udids, app)
         app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
+        app.var_custom_webclip_link = _Value("example.com")
+        app.var_custom_webclip_link2 = _Value("https://example.com/other?a=1&b=2")
+        webclips = BB_RB.App._custom_webclips(app)
 
         def fake_push(udid, profile_path, label, url, max_retries=2):
-            self.assertTrue(os.path.isfile(profile_path))
+            payloads = plistlib.loads(Path(profile_path).read_bytes())["PayloadContent"]
+            self.assertEqual(
+                [("EXAMPLE.COM", "https://example.com"), ("EXAMPLE.COM (2)", "https://example.com/other?a=1&b=2")],
+                [(payload["Label"], payload["URL"]) for payload in payloads],
+            )
+            self.assertNotEqual(payloads[0]["PayloadIdentifier"], payloads[1]["PayloadIdentifier"])
             seen_paths.append(profile_path)
             pushed.append(udid)
             return True
 
         app._push_webclip_to_device = fake_push
         with patch.object(BB_RB, "_ios_usable", return_value=(True, "ios.exe")):
-            ok = BB_RB.App._push_webclip_all(app, "Test", "https://example.com")
+            ok = BB_RB.App._push_webclip_all(app, webclips)
 
         self.assertTrue(ok)
         self.assertCountEqual(["u1", "u2"], pushed)
@@ -2299,6 +2307,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 var_active_store=types.SimpleNamespace(get=lambda: "A", set=lambda _v: None),
                 var_show_extra_tabs=types.SimpleNamespace(get=lambda: True, set=lambda _v: None),
                 var_custom_webclip_link=types.SimpleNamespace(get=lambda: "", set=lambda _v: None),
+                var_custom_webclip_link2=types.SimpleNamespace(get=lambda: "https://example.com/", set=lambda _v: None),
                 daily_restore_date="2026-11-25",
                 daily_restore_count=5,
                 hourly_restore_stats=HourlyRestoreStats("2026-11-25", {"09": 5}),
@@ -2316,6 +2325,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 app._save_settings_from_ui()
                 saved = json.loads(settings_fp.read_text(encoding="utf-8"))
                 self.assertEqual(str(custom_ipas), saved["ipasDir"])
+                self.assertEqual("https://example.com/", saved["customWebclipLink2"])
                 self.assertEqual([], list(Path(tmp).glob(".settings_*.tmp")))
 
                 ipa_holder["v"] = "OLD"
@@ -2398,7 +2408,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         ), patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
             BB_RB, "_fixed_ios_exe", return_value="ios.exe"
         ):
-            app._auto_activate_launch("u1", True, "ja_JP|ja", True, False, "", "", True)
+            app._auto_activate_launch("u1", True, "ja_JP|ja", True, auto_block_update=True)
 
         self.assertEqual(
             [("block", "u1", "C:/NOOTA.mobileconfig"), ("activate", "u1", "activate")],
@@ -2410,7 +2420,8 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         app2 = helper.make_app()
         app2.operations.begin("u2", "auto_activate")
         events2 = []
-        app2._push_webclip_profile = lambda u, url, lbl: events2.append(("webclip", u, url, lbl)) or True
+        app2._push_webclip_profile = lambda u, webclips: events2.append(("webclip", u, webclips)) or True
+        webclips = (("SMS.GHICHU.DEV", "https://sms.ghichu.dev/"), ("EXAMPLE.COM", "https://example.com/"))
         app2._get_noota_profile_path = lambda: "C:/NOOTA.mobileconfig"
         app2._block_update_single = lambda u, p, exe, max_retries=2: events2.append(("block", u, p)) or True
         app2._batch_activate_worker = lambda *args, **kwargs: events2.append(("activate", args[0], args[4])) or True
@@ -2421,12 +2432,12 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             BB_RB, "_fixed_ios_exe", return_value="ios.exe"
         ):
             app2._auto_activate_launch(
-                "u2", True, "ja_JP|ja", True, True, "https://sms.ghichu.dev/", "SMS.GHICHU.DEV", True
+                "u2", True, "ja_JP|ja", True, webclips, auto_block_update=True,
             )
 
         self.assertEqual(
             [
-                ("webclip", "u2", "https://sms.ghichu.dev/", "SMS.GHICHU.DEV"),
+                ("webclip", "u2", webclips),
                 ("block", "u2", "C:/NOOTA.mobileconfig"),
                 ("activate", "u2", "activate"),
             ],
@@ -2449,7 +2460,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         ), patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
             BB_RB, "_fixed_ios_exe", return_value="ios.exe"
         ):
-            app._auto_activate_launch("u1", False, "ja_JP|ja", True, False, "", "", True)
+            app._auto_activate_launch("u1", False, "ja_JP|ja", True, auto_block_update=True)
 
         self.assertEqual(["u1"], activated)
         self.assertEqual({"u1": "activate"}, app.operations.snapshot())
@@ -2461,9 +2472,8 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         app.operations.begin("u1", "auto_activate")
         launches = []
         app._auto_activate_launch = lambda *args: launches.append(args)
-        BB_RB.App._queue_auto_activate(
-            app, "u1", True, "ja_JP|ja", True, True, "https://sms.ghichu.dev/", "SMS.GHICHU.DEV", True
-        )
+        webclips = (("SMS.GHICHU.DEV", "https://sms.ghichu.dev/"),)
+        BB_RB.App._queue_auto_activate(app, "u1", True, "ja_JP|ja", True, webclips, auto_block_update=True)
         jobs = list(app.auto_activate_queue)
         app.auto_activate_queue.clear()
 
@@ -2475,7 +2485,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             BB_RB.App._run_auto_activate_batch(app, jobs)
 
         self.assertEqual(
-            [("u1", True, "ja_JP|ja", True, True, "https://sms.ghichu.dev/", "SMS.GHICHU.DEV", True)],
+            [("u1", True, "ja_JP|ja", True, webclips, True)],
             launches,
         )
 
