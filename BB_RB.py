@@ -5827,18 +5827,34 @@ class App(tk.Tk):
             self.log(target_udid, f"Bắt đầu Restore: {src_name} | hoãn reboot={restore_batch is not None}")
 
             if row:
-                row.push_step("Restore 0% • Đối chiếu dữ liệu...")
+                row.push_step("Restore 0% • Đang khởi chạy")
                 row.set_pct(0)
 
             if hasattr(self, "_last_progress_log") and isinstance(self._last_progress_log, dict):
                 self._last_progress_log[target_udid] = None
             last_pct = -1
-            last_restore_output = time.monotonic()
+            restore_started = time.monotonic()
+            last_restore_output = restore_started
+            saw_file_activity = False
+            last_file_update = float("-inf")
 
             def on_line(s, is_err=False):
-                nonlocal last_pct, last_restore_output
+                nonlocal last_pct, last_restore_output, saw_file_activity, last_file_update
                 if not is_err:
                     last_restore_output = time.monotonic()
+                    if last_pct <= 0:
+                        file_pct = re.match(r"^\[[=> ]+\]\s*(\d+(?:\.\d+)?)%", s)
+                        if file_pct or s.startswith(("Sending ", "Receiving ")):
+                            if not saw_file_activity:
+                                elapsed = last_restore_output - restore_started
+                                self.log(target_udid, f"Bắt đầu thấy hoạt động truyền tệp sau {elapsed:.1f}s.")
+                            if row and (not saw_file_activity or
+                                        (file_pct and last_restore_output - last_file_update >= 0.5)):
+                                detail = f"Tệp hiện tại {file_pct[1]}%" if file_pct else "Đang truyền tệp"
+                                row.push_step(f"Restore 0% • {detail}")
+                                last_file_update = last_restore_output
+                            saw_file_activity = True
+                            return
                 if is_err or self._should_log_stream_line(target_udid, s):
                     # idevicebackup2.exe LUÔN in nhãn "Backup [...] NN%" cho cả chiều
                     # restore (quirk có sẵn của chính binary, không phải app ghi sai).
@@ -5850,7 +5866,10 @@ class App(tk.Tk):
                 if pct is not None and pct != last_pct and row:
                     last_pct = pct
                     row.set_pct(pct)
-                    row.push_step("Restore 0% • Đối chiếu dữ liệu..." if pct == 0 else f"Restore {pct}%")
+                    if pct > 0:
+                        row.push_step(f"Restore {pct}%")
+                    elif not saw_file_activity:
+                        row.push_step("Restore 0% • Chờ tiến độ từ máy")
 
             def disconnected_restore():
                 with self.lock:

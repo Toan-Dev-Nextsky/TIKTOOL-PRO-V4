@@ -2,6 +2,12 @@
 
 Tất cả những thay đổi và nâng cấp quan trọng của dự án được ghi nhận đầy đủ tại đây.
 
+## [Hiển thị truyền tệp khi Restore còn 0%] - 2026-12-06
+
+- Thẻ thiết bị hiển thị trạng thái khởi chạy, chờ tiến độ hoặc tiến độ của tệp hiện tại khi Restore tổng còn 0%. Nhật ký ghi thời gian đến tín hiệu hoạt động truyền tệp đầu tiên trong giai đoạn này.
+- Tăng cấu hình từ 20 lên 32 suất đồng thời, dùng chung cho Restore, Backup và cài IPA. App đọc cấu hình khi khởi động.
+- Đợt thực tế lúc 16:26 có 14 máy bắt đầu cùng lúc và báo hoạt động trong giây đầu. Mốc tiến độ tổng dương đầu tiên ghi trong log xuất hiện sau 18–75 giây. Cả 14 máy nạp xong sau 1 phút 53 giây, chuyển kho thành công và hoàn tất Auto Activate sau 5 phút 50 giây tính từ lúc bắt đầu. Số đo của đợt này chưa đủ để kết luận tốc độ nạp tăng.
+
 ## [Chống tranh chấp USB trong Polling khi chạy nhiều máy] - 2026-11-26
 
 - Tách `poll_connected_udids` phân biệt lỗi/timeout `idevice_id -l` (`None`) với trường hợp không còn máy cắm (`[]`) để tránh xóa nhầm `TRUSTED_CACHE` và `info_cache` khi USB đang tải nặng.
