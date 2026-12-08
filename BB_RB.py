@@ -168,7 +168,24 @@ AUTO_ACTIVATE_READY_CHECKS = 30
 AUTO_ACTIVATE_READY_INTERVAL_SECONDS = 3
 AUTO_ACTIVATE_STABLE_SAMPLES = 3
 AUTO_ACTIVATE_LOCKDOWN_TIMEOUT = 30
+# Sau Restore + Reboot, dịch vụ MCInstall/profiled trên iOS có thể cần ~170-185s mới sẵn sàng.
+# Dùng timeout ngắn (12s) ở các lần thử đầu để bắt nhịp ngay khi iOS mở khóa thay vì treo kịch 30s x 2,
+# vẫn giữ tổng ngân sách chờ ~93s (tương đương 30s x 3) với lần cuối 25s cho USB tải nặng.
+PROFILE_PUSH_RETRY_TIMEOUTS = (12, 12, 12, 12, 15, 25)
 CONFIRM_GRID_COLUMNS = 3
+
+
+def _profile_push_timeouts(max_retries=None):
+    """Trả về tuple timeout (giây) cho từng lần thử đẩy profile qua ios.exe."""
+    if max_retries is None:
+        return PROFILE_PUSH_RETRY_TIMEOUTS
+    attempts = max(1, int(max_retries) + 1)
+    if attempts == 1:
+        return (PROFILE_PUSH_RETRY_TIMEOUTS[-1],)
+    if attempts <= len(PROFILE_PUSH_RETRY_TIMEOUTS):
+        return PROFILE_PUSH_RETRY_TIMEOUTS[: attempts - 1] + (PROFILE_PUSH_RETRY_TIMEOUTS[-1],)
+    extra = attempts - len(PROFILE_PUSH_RETRY_TIMEOUTS)
+    return PROFILE_PUSH_RETRY_TIMEOUTS + (PROFILE_PUSH_RETRY_TIMEOUTS[-1],) * extra
 PAIR_LOCK = threading.Lock()
 PROCESS_RUNNER = ProcessRunner()
 
@@ -2628,7 +2645,7 @@ class App(tk.Tk):
                 f"Thành công {success}/{total} thiết bị.\nKiểm tra log để xem máy nào lỗi.",
             )
 
-    def _block_update_single(self, udid, profile_path, ios_exe, max_retries=2):
+    def _block_update_single(self, udid, profile_path, ios_exe, max_retries=None):
         """Đẩy profile chặn update lên 1 thiết bị."""
         row = self.rows.get(udid)
         if not NOOTA_SEMAPHORE.acquire(timeout=1):
@@ -2636,14 +2653,15 @@ class App(tk.Tk):
                 row.push_step("Chờ slot chặn update...")
             NOOTA_SEMAPHORE.acquire()
         try:
-            attempts = max(1, int(max_retries) + 1)
-            for attempt in range(1, attempts + 1):
+            timeouts = _profile_push_timeouts(max_retries)
+            attempts = len(timeouts)
+            for attempt, attempt_timeout in enumerate(timeouts, 1):
                 cmd = [ios_exe, "profile", "add", profile_path, f"--udid={udid}", "--nojson"]
                 self.log(udid, f"Chặn Update iOS (lần {attempt}/{attempts})")
                 if row:
                     row.set_task(f"Block Update {attempt}/{attempts}")
                     row.push_step(f"Gửi profile chặn update {attempt}/{attempts}")
-                rc, out = run_capture(cmd, timeout=30)
+                rc, out = run_capture(cmd, timeout=attempt_timeout)
                 out = (out or "").strip()
                 low = out.lower()
                 ok = (rc == 0) and ("level=fatal" not in low) and ("level=error" not in low)
@@ -3112,7 +3130,51 @@ class App(tk.Tk):
             if operation_reserved:
                 self.operations.end(udid, "erase")
 
-    def _batch_activate_worker(self, udid, set_language=None, language_preset=None, operation_reserved=False, operation_kind="activate"):
+    def _run_activate_stage1(self, udid, idevact, task="Batch Activate"):
+        """Giai đoạn 1: ideviceactivation activate + xác minh ActivationState trực tiếp từ thiết bị."""
+        self._update_card_progress(udid, pct=5, task=f"{task} 5%", step="Đang kích hoạt...")
+
+        cmd = [idevact, "activate", "-u", udid, "-b"]
+        self.log(udid, "RUN: " + " ".join(cmd))
+
+        activate_ok = False
+        _t_stage = time.monotonic()
+        for attempt in range(1, 4):
+            rc, out = run_capture(cmd)
+            self.log(udid, out or f"exit {rc}", is_err=(rc != 0))
+
+            low = (out or "").lower()
+            activate_ok = (rc == 0) or ("already activated" in low) or ("device is already activated" in low)
+            if activate_ok:
+                break
+
+            if attempt < 3 and ("lockdownd" in low or "could not connect" in low or "failed to connect" in low):
+                self.log(udid, f"⚠️ Lockdownd đang bận, thử lại sau 5s (lần {attempt}/3)...")
+                self._update_card_progress(udid, step=f"Đợi lockdownd ({attempt}/3)...")
+                time.sleep(5)
+            else:
+                break
+        self.log(udid, f"⏱ Giai đoạn 1 Activate: {time.monotonic() - _t_stage:.1f}s")
+
+        if not activate_ok:
+            self._update_card_progress(udid, task=f"{task} lỗi", step="Activate thất bại")
+            self.log(udid, "Kích hoạt thất bại!", is_err=True)
+            return False
+
+        # === XÁC MINH GIAI ĐOẠN 1: hỏi lại chính thiết bị, không tin mỗi exit code ===
+        _t_stage = time.monotonic()
+        state_after_activate = query_activation_state(udid)
+        self.log(udid, f"⏱ Xác minh state sau Activate: {time.monotonic() - _t_stage:.1f}s")
+        if state_after_activate:
+            self.log(udid, f"Trạng thái kích hoạt sau lệnh Activate: {state_after_activate}")
+        if activation_state_is_activated(state_after_activate) is False:
+            self._update_card_progress(udid, task=f"{task} lỗi", step=f"Chưa Activate ({state_after_activate})")
+            self.log(udid, f"Lệnh Activate báo OK nhưng thiết bị vẫn ở trạng thái {state_after_activate}. Dừng lại để không báo thành công sai.", is_err=True)
+            return False
+
+        return True
+
+    def _batch_activate_worker(self, udid, set_language=None, language_preset=None, operation_reserved=False, operation_kind="activate", stage1_done=False):
         """Worker xử lý kích hoạt từng thiết bị: 3 giai đoạn Activate → Skip Setup → Set Lang"""
         with self.lock:
             self.active_activates.add(udid)
@@ -3139,9 +3201,9 @@ class App(tk.Tk):
             idevact = which_tool("ideviceactivation")
             ios_ok, ios_msg = _ios_usable()
             ios_exe = _fixed_ios_exe()
-            if not idevact or not ios_ok:
+            if (not stage1_done and not idevact) or not ios_ok:
                 missing = []
-                if not idevact:
+                if not stage1_done and not idevact:
                     missing.append("ideviceactivation.exe")
                 if not ios_ok:
                     missing.append("ios.exe")
@@ -3152,45 +3214,14 @@ class App(tk.Tk):
                 return False
 
             # === GIAI ĐOẠN 1: ideviceactivation activate (5% → 40%) ===
-            self._update_card_progress(udid, pct=5, task=f"{task} 5%", step="Đang kích hoạt...")
-
-            cmd = [idevact, "activate", "-u", udid, "-b"]
-            self.log(udid, "RUN: " + " ".join(cmd))
-
-            activate_ok = False
-            _t_stage = time.monotonic()
-            for attempt in range(1, 4):
-                rc, out = run_capture(cmd)
-                self.log(udid, out or f"exit {rc}", is_err=(rc != 0))
-
-                low = (out or "").lower()
-                activate_ok = (rc == 0) or ("already activated" in low) or ("device is already activated" in low)
-                if activate_ok:
-                    break
-
-                if attempt < 3 and ("lockdownd" in low or "could not connect" in low or "failed to connect" in low):
-                    self.log(udid, f"⚠️ Lockdownd đang bận, thử lại sau 5s (lần {attempt}/3)...")
-                    self._update_card_progress(udid, step=f"Đợi lockdownd ({attempt}/3)...")
-                    time.sleep(5)
+            if not stage1_done:
+                stage1_runner = getattr(self, "_run_activate_stage1", None)
+                if stage1_runner is None:
+                    stage1_ok = App._run_activate_stage1(self, udid, idevact, task=task)
                 else:
-                    break
-            self.log(udid, f"⏱ Giai đoạn 1 Activate: {time.monotonic() - _t_stage:.1f}s")
-
-            if not activate_ok:
-                self._update_card_progress(udid, task=f"{task} lỗi", step="Activate thất bại")
-                self.log(udid, "Kích hoạt thất bại!", is_err=True)
-                return False
-
-            # === XÁC MINH GIAI ĐOẠN 1: hỏi lại chính thiết bị, không tin mỗi exit code ===
-            _t_stage = time.monotonic()
-            state_after_activate = query_activation_state(udid)
-            self.log(udid, f"⏱ Xác minh state sau Activate: {time.monotonic() - _t_stage:.1f}s")
-            if state_after_activate:
-                self.log(udid, f"Trạng thái kích hoạt sau lệnh Activate: {state_after_activate}")
-            if activation_state_is_activated(state_after_activate) is False:
-                self._update_card_progress(udid, task=f"{task} lỗi", step=f"Chưa Activate ({state_after_activate})")
-                self.log(udid, f"Lệnh Activate báo OK nhưng thiết bị vẫn ở trạng thái {state_after_activate}. Dừng lại để không báo thành công sai.", is_err=True)
-                return False
+                    stage1_ok = stage1_runner(udid, idevact, task=task)
+                if not stage1_ok:
+                    return False
 
             # === GIAI ĐOẠN 2: ios.exe prepare --skip-all (45% → 75%) ===
             self._update_card_progress(udid, pct=45, task=f"{task} 45%", step="Skip Setup Assistant...")
@@ -3383,7 +3414,7 @@ class App(tk.Tk):
                 self.operations.end(udid, operation_kind)
 
     # ================== TIỆN ÍCH WEB APP (WEBCLIP PROFILE TO IPHONE) ==================
-    def _push_webclip_to_device(self, udid, profile_path, label, url, max_retries=2):
+    def _push_webclip_to_device(self, udid, profile_path, label, url, max_retries=None):
         row = self.rows.get(udid)
         ios_exe = _fixed_ios_exe()
         if not ios_exe:
@@ -3391,15 +3422,16 @@ class App(tk.Tk):
             if row: row.set_task("Thiếu ios.exe")
             return False
 
-        attempts = max(1, int(max_retries) + 1)
-        for attempt in range(1, attempts + 1):
+        timeouts = _profile_push_timeouts(max_retries)
+        attempts = len(timeouts)
+        for attempt, attempt_timeout in enumerate(timeouts, 1):
             cmd = [ios_exe, "profile", "add", profile_path, f"--udid={udid}", "--nojson"]
             self.log(udid, f"Đẩy Web App '{label}' -> {url} (lần {attempt}/{attempts})")
             self.log(udid, "RUN: " + " ".join(cmd))
             if row:
                 row.set_task(f"Web App {attempt}/{attempts}")
                 row.push_step(f"Đẩy Web App {attempt}/{attempts}")
-            rc, out = run_capture(cmd, timeout=30)
+            rc, out = run_capture(cmd, timeout=attempt_timeout)
             out = (out or "").strip()
             low = out.lower()
             ok = (rc == 0) and ("level=fatal" not in low) and ("level=error" not in low)
@@ -3429,7 +3461,7 @@ class App(tk.Tk):
         try:
             with open(profile_path, "wb") as f:
                 f.write(_make_webclip_mobileconfig(webclips))
-            return self._push_webclip_to_device(udid, profile_path, label, urls, max_retries=2)
+            return self._push_webclip_to_device(udid, profile_path, label, urls)
         finally:
             try:
                 if os.path.exists(profile_path):
@@ -3472,7 +3504,7 @@ class App(tk.Tk):
                         row.push_step("Chờ slot Web App...")
                     NOOTA_SEMAPHORE.acquire()
                 try:
-                    return bool(self._push_webclip_to_device(udid, profile_path, label, urls, max_retries=2))
+                    return bool(self._push_webclip_to_device(udid, profile_path, label, urls))
                 finally:
                     NOOTA_SEMAPHORE.release()
                     if has_ops:
@@ -6167,6 +6199,25 @@ class App(tk.Tk):
             self.log(udid, f"⚠️ lockdownd chưa phản hồi sau {AUTO_ACTIVATE_LOCKDOWN_TIMEOUT}s (thiết bị chưa Activate thường chưa trả lời). Tiếp tục Activate.", is_warn=True)
 
         current_op = "auto_activate"
+        pre_activated = False
+
+        # Khi có gửi profile (Web App / Chặn Update), chạy Giai đoạn 1 (ideviceactivation)
+        # trước để gối đầu ~6-8s với thời gian iOS khởi tạo dịch vụ MCInstall/profiled.
+        if webclips or auto_block_update:
+            stage1_runner = getattr(self, "_run_activate_stage1", None)
+            idevact = which_tool("ideviceactivation") if stage1_runner is not None else None
+            if stage1_runner is not None and idevact:
+                ACTIVATE_SEMAPHORE.acquire()
+                try:
+                    pre_activated = bool(stage1_runner(udid, idevact, task="Batch Activate"))
+                finally:
+                    ACTIVATE_SEMAPHORE.release()
+                if not pre_activated:
+                    self.log(
+                        udid,
+                        "⚠️ Giai đoạn 1 trước khi gửi profile chưa hoàn tất; sẽ tiếp tục gửi profile rồi chạy lại đầy đủ Batch Activate.",
+                        is_warn=True,
+                    )
 
         if webclips:
             if operation_reserved and not self.operations.transition(
@@ -6203,7 +6254,7 @@ class App(tk.Tk):
             noota_path = get_noota()
             if not noota_path:
                 self.log(udid, f"⚠️ Không tìm thấy {NOOTA_PROFILE_FILENAME}; bỏ qua Chặn Update và tiếp tục Activate.", is_err=True)
-            elif self._block_update_single(udid, noota_path, _fixed_ios_exe(), max_retries=2):
+            elif self._block_update_single(udid, noota_path, _fixed_ios_exe()):
                 self.log(udid, "✓ Đã gửi profile Chặn Update iOS trước khi Activate.")
             else:
                 self.log(udid, "⚠️ Gửi profile Chặn Update sau Restore thất bại; vẫn tiếp tục Activate. Có thể gửi lại thủ công sau.", is_err=True)
@@ -6218,6 +6269,10 @@ class App(tk.Tk):
             )
             return False
 
+        if pre_activated:
+            return self._batch_activate_worker(
+                udid, set_language, language_preset, operation_reserved, "activate", stage1_done=True
+            )
         return self._batch_activate_worker(
             udid, set_language, language_preset, operation_reserved, "activate"
         )

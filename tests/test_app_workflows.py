@@ -2634,6 +2634,121 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         finally:
             BB_RB.TRUSTED_CACHE.discard("u1")
 
+    def test_profile_push_uses_progressive_retry_timeouts(self):
+        """WebClip và Block Update dùng lịch timeout ngắn dần (12s x 4, 15s, 25s) thay vì treo 30s x 2."""
+        self.assertEqual((12, 12, 12, 12, 15, 25), BB_RB._profile_push_timeouts(None))
+        self.assertEqual((25,), BB_RB._profile_push_timeouts(0))
+        self.assertEqual((12, 12, 25), BB_RB._profile_push_timeouts(2))
+
+        app = types.SimpleNamespace(
+            rows={},
+            log=lambda *_a, **_kw: None,
+        )
+        seen_wc_timeouts = []
+
+        def fake_wc_capture(cmd, timeout=120):
+            seen_wc_timeouts.append(timeout)
+            if len(seen_wc_timeouts) < 4:
+                return (1, "Command timed out")
+            return (0, 'level=info msg="profile installed"')
+
+        with patch.object(BB_RB, "_fixed_ios_exe", return_value="ios.exe"), patch.object(
+            BB_RB, "run_capture", side_effect=fake_wc_capture
+        ), patch.object(BB_RB.time, "sleep"):
+            ok_wc = BB_RB.App._push_webclip_to_device(
+                app, "u1", "clip.mobileconfig", "SMS", "https://sms.ghichu.dev/"
+            )
+
+        self.assertTrue(ok_wc)
+        self.assertEqual([12, 12, 12, 12], seen_wc_timeouts)
+
+        seen_noota_timeouts = []
+
+        def fake_noota_capture(cmd, timeout=120):
+            seen_noota_timeouts.append(timeout)
+            return (1, "Command timed out")
+
+        with patch.object(BB_RB, "run_capture", side_effect=fake_noota_capture), patch.object(
+            BB_RB.time, "sleep"
+        ):
+            ok_noota = BB_RB.App._block_update_single(app, "u1", "noota.mobileconfig", "ios.exe")
+
+        self.assertFalse(ok_noota)
+        self.assertEqual([12, 12, 12, 12, 15, 25], seen_noota_timeouts)
+
+    def test_auto_activate_runs_stage1_before_webclip_without_repeating_stage1(self):
+        """Giai đoạn 1 (ideviceactivation) chạy trước WebClip để gối đầu MCInstall và không chạy lặp lại."""
+        app = make_worker_app()
+        app.operations = BB_RB.OperationRegistry()
+        app.operations.begin("u1", "auto_activate")
+        app._update_card_step = lambda *_a, **_kw: None
+        app._auto_activate_launch = types.MethodType(BB_RB.App._auto_activate_launch, app)
+        app._run_activate_stage1 = types.MethodType(BB_RB.App._run_activate_stage1, app)
+        app._batch_activate_worker = types.MethodType(BB_RB.App._batch_activate_worker, app)
+
+        events = []
+
+        def fake_capture(cmd, timeout=120):
+            if "ideviceactivation" in str(cmd[0]) and len(cmd) > 1 and cmd[1] == "activate":
+                events.append(("stage1_activate", cmd))
+                return (0, "Activation server reports that device is already activated.")
+            events.append(("state_cmd", cmd))
+            return (0, "Activated")
+
+        def fake_push_webclip(udid, webclips):
+            events.append(("webclip", udid, webclips))
+            return True
+
+        app._push_webclip_profile = fake_push_webclip
+        runner = _FakeProcessRunner([cmd_result(0, '"ok"'), cmd_result(0, '{"Language":"ja"}')])
+        webclips = (("SMS.GHICHU.DEV", "https://sms.ghichu.dev/"),)
+
+        with patch.object(BB_RB.time, "sleep"), patch.object(
+            BB_RB, "ideviceinfo_k", return_value="iPhone"
+        ), patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
+            BB_RB, "which_tool", side_effect=lambda name: f"{name}.exe"
+        ), patch.object(BB_RB, "_ios_usable", return_value=(True, "ios.exe")), patch.object(
+            BB_RB, "_fixed_ios_exe", return_value="ios.exe"
+        ), patch.object(BB_RB, "run_capture", side_effect=fake_capture), patch.object(
+            BB_RB, "PROCESS_RUNNER", runner
+        ):
+            ok = app._auto_activate_launch("u1", True, "ja_JP|ja", True, webclips)
+
+        self.assertTrue(ok)
+        # Stage 1 chạy đúng 1 lần trước WebClip, không lặp lại trong _batch_activate_worker
+        stage1_calls = [e for e in events if e[0] == "stage1_activate"]
+        self.assertEqual(1, len(stage1_calls))
+        event_kinds = [e[0] for e in events]
+        self.assertLess(event_kinds.index("stage1_activate"), event_kinds.index("webclip"))
+        # Skip Setup + Set Language vẫn chạy đủ sau WebClip
+        self.assertEqual(2, len(runner.commands))
+        self.assertEqual("prepare", runner.commands[0][1])
+        self.assertEqual("lang", runner.commands[1][1])
+        self.assertEqual({}, app.operations.snapshot())
+
+    def test_auto_activate_falls_back_to_full_stage1_if_pre_activate_fails(self):
+        """Nếu pre-activate Stage 1 lỗi, vẫn gửi WebClip và chuyển tiếp sang _batch_activate_worker chạy đủ Stage 1."""
+        helper = AutoActivateBatchTests()
+        app = helper.make_app()
+        app.operations.begin("u1", "auto_activate")
+        events = []
+        app._run_activate_stage1 = lambda udid, idevact, task="Batch Activate": events.append(("pre_s1", udid)) or False
+        app._push_webclip_profile = lambda udid, webclips: events.append(("webclip", udid)) or True
+        app._batch_activate_worker = lambda *args, **kwargs: events.append(("worker", args[0], kwargs.get("stage1_done", False))) or True
+
+        with patch.object(BB_RB.time, "sleep"), patch.object(
+            BB_RB, "ideviceinfo_k", return_value="iPhone"
+        ), patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
+            BB_RB, "which_tool", return_value="ideviceactivation.exe"
+        ):
+            ok = app._auto_activate_launch("u1", True, "ja_JP|ja", True, (("SMS", "https://sms.ghichu.dev/"),))
+
+        self.assertTrue(ok)
+        self.assertEqual(
+            [("pre_s1", "u1"), ("webclip", "u1"), ("worker", "u1", False)],
+            events,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

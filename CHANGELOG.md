@@ -2,6 +2,12 @@
 
 Tất cả những thay đổi và nâng cấp quan trọng của dự án được ghi nhận đầy đủ tại đây.
 
+## [Tối ưu Auto Activate & Retry đẩy Profile sau Restore] - 2026-12-08
+
+- Tách Giai đoạn 1 (`ideviceactivation activate`) thành `_run_activate_stage1` và chạy trước bước đẩy Web App / Chặn Update trong `_auto_activate_launch` để gối đầu với quá trình khởi tạo `MCInstall` trên iOS sau reboot; truyền `stage1_done=True` vào `_batch_activate_worker` để tránh chạy lặp lại (tự fallback về chạy đủ Giai đoạn 1 nếu pre-activate lỗi).
+- Thay timeout cứng `30s × 3` khi đẩy profile qua `ios.exe profile add` bằng lịch timeout tiến độ `PROFILE_PUSH_RETRY_TIMEOUTS = (12, 12, 12, 12, 15, 25)` (`_profile_push_timeouts`) cho cả `_push_webclip_to_device` và `_block_update_single`, giúp bắt nhịp ngay khi `MCInstall` mở khóa.
+- Bổ sung 3 unit test kiểm chứng trong `BugFixAuditRegressionTests` ([tests/test_app_workflows.py](file:///c:/TIKTOOL%20PRO%20V4/tests/test_app_workflows.py)); `py_compile` sạch và **175/175 unit tests PASS** (`settings.json` giữ nguyên). Đợt chạy thật (`tiktool-20261208-183527.log`) đạt `14/14` thành công (`USB ổn định → xong 14 máy: 95s`).
+
 ## [Hiển thị truyền tệp khi Restore còn 0%] - 2026-12-06
 
 - Thẻ thiết bị hiển thị trạng thái khởi chạy, chờ tiến độ hoặc tiến độ của tệp hiện tại khi Restore tổng còn 0%. Nhật ký ghi thời gian đến tín hiệu hoạt động truyền tệp đầu tiên trong giai đoạn này.
