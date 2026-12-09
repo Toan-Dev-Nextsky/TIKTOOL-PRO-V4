@@ -2,6 +2,13 @@
 
 Tất cả những thay đổi và nâng cấp quan trọng của dự án được ghi nhận đầy đủ tại đây.
 
+## [Nút Reboot riêng từng máy & Màu phân biệt iOS 27+] - 2026-12-09
+
+- Thêm nút `↻ Reboot` (`DeviceCard.btn_reboot`) ngay cạnh badge `Slot` trên từng thẻ thiết bị, gọi `App.reboot_single_device(udid)` để khởi động lại riêng máy đó mà không ảnh hưởng các máy khác.
+- Bảo vệ 2 lớp chỉ cho phép Reboot khi máy nhàn rỗi: UI tự làm mờ và vô hiệu hóa nút (`set_reboot_enabled(False)`) khi thiết bị đang chạy tác vụ, đồng thời `_device_busy_reason` chặn cứng khi máy đang Restore, Backup, Activate, chờ Auto Activate, Reboot hoặc bất kỳ thao tác nào khác. Không đụng vào luồng truyền dữ liệu Restore/Backup.
+- Tách nhãn `DeviceCard.lbl_ios` và dùng `_ios_version_color` (`COLOR_IOS_27_ACCENT = "#FBBF24"`): iOS 27+ hiển thị màu vàng cam nổi bật để phân biệt trực quan với iOS 26 (trắng sáng).
+- Bổ sung 2 unit test kiểm chứng trong `BugFixAuditRegressionTests` ([tests/test_app_workflows.py](file:///c:/TIKTOOL%20PRO%20V4/tests/test_app_workflows.py)); `py_compile` sạch và **177/177 unit tests PASS** (`settings.json` giữ nguyên).
+
 ## [Tối ưu Auto Activate & Retry đẩy Profile sau Restore] - 2026-12-08
 
 - Tách Giai đoạn 1 (`ideviceactivation activate`) thành `_run_activate_stage1` và chạy trước bước đẩy Web App / Chặn Update trong `_auto_activate_launch` để gối đầu với quá trình khởi tạo `MCInstall` trên iOS sau reboot; truyền `stage1_done=True` vào `_batch_activate_worker` để tránh chạy lặp lại (tự fallback về chạy đủ Giai đoạn 1 nếu pre-activate lỗi).

@@ -2749,6 +2749,159 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             events,
         )
 
+    def test_device_card_reboot_button_and_single_device_reboot_guards(self):
+        """Nút Reboot trên từng DeviceCard gọi reboot_single_device đúng UDID và chặn khi máy đang bận/reboot."""
+        clicked = []
+        fake_app = types.SimpleNamespace(
+            _check_device_ipa_match=lambda _u: (False, ""),
+            reboot_single_device=lambda u: clicked.append(u) or True,
+        )
+        root = BB_RB.tk.Tk()
+        root.withdraw()
+        try:
+            card = BB_RB.DeviceCard(
+                root,
+                "00008101-001148EA0A2A001E",
+                {"name": "iPhone", "ios": "26.6.1", "model": "iPhone13,1", "ecid": "123", "trusted": True},
+                app_ref=fake_app,
+            )
+            self.assertTrue(hasattr(card, "btn_reboot"))
+            card.btn_reboot.invoke()
+            self.assertEqual(["00008101-001148EA0A2A001E"], clicked)
+
+            # Khóa nút khi máy bận → state=disabled và bấm không gọi reboot
+            card.set_reboot_enabled(False)
+            self.assertEqual("disabled", str(card.btn_reboot.cget("state")))
+            card.btn_reboot.invoke()
+            card._trigger_single_reboot()
+            self.assertEqual(["00008101-001148EA0A2A001E"], clicked)
+
+            # Mở lại khi máy nhàn rỗi
+            card.set_reboot_enabled(True)
+            self.assertEqual("normal", str(card.btn_reboot.cget("state")))
+            card.btn_reboot.invoke()
+            self.assertEqual(["00008101-001148EA0A2A001E"] * 2, clicked)
+        finally:
+            root.destroy()
+
+        # Kiểm tra logic bảo vệ trong App.reboot_single_device
+        messages = []
+        reboot_btn_states = []
+        fake_row = types.SimpleNamespace(set_reboot_enabled=lambda val: reboot_btn_states.append(val))
+        app = types.SimpleNamespace(
+            lock=threading.Lock(),
+            operations=BB_RB.OperationRegistry(),
+            active_restores=set(),
+            active_backups=set(),
+            active_activates=set(),
+            auto_activate_queue=[],
+            reboot_tracker=RebootTracker(),
+            _reboot_hidden_cards=set(),
+            rows={"u1": fake_row},
+            _require_license=lambda: True,
+            log=lambda *args, **kwargs: messages.append((args, kwargs)),
+        )
+        app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
+        app._launch_power_worker = types.MethodType(BB_RB.App._launch_power_worker, app)
+        app._reboot_worker = types.MethodType(BB_RB.App._reboot_worker, app)
+        app.reboot_single_device = types.MethodType(BB_RB.App.reboot_single_device, app)
+
+        # 1. Thiếu idevicediagnostics.exe → báo lỗi, không chạy
+        with patch.object(BB_RB, "which_tool", return_value=None), patch.object(
+            BB_RB.messagebox, "showerror"
+        ) as err_box:
+            self.assertFalse(app.reboot_single_device("u1"))
+            self.assertEqual(1, err_box.call_count)
+
+        # 2. Máy đang Restore (operations + active_restores) → chặn & khóa nút
+        self.assertTrue(app._begin_operation("u1", "restore"))
+        self.assertEqual([False], reboot_btn_states)
+        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ), patch.object(BB_RB, "run_capture") as cap:
+            self.assertFalse(app.reboot_single_device("u1"))
+            self.assertEqual(0, cap.call_count)
+        app.operations.end("u1", "restore")
+
+        # 2b. Máy đang Backup (active_backups) → chặn ngay cả khi operations chưa có
+        app.active_backups.add("u1")
+        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
+            BB_RB, "run_capture"
+        ) as cap:
+            self.assertFalse(app.reboot_single_device("u1"))
+            self.assertEqual(0, cap.call_count)
+        app.active_backups.discard("u1")
+
+        # 2c. Máy đang Restore trong active_restores hoặc chờ Auto Activate → chặn
+        app.active_restores.add("u1")
+        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
+            BB_RB, "run_capture"
+        ) as cap:
+            self.assertFalse(app.reboot_single_device("u1"))
+            self.assertEqual(0, cap.call_count)
+        app.active_restores.discard("u1")
+
+        app.auto_activate_queue.append(("u1", True, "ja_JP|ja", True, (), False))
+        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
+            BB_RB, "run_capture"
+        ) as cap:
+            self.assertFalse(app.reboot_single_device("u1"))
+            self.assertEqual(0, cap.call_count)
+        app.auto_activate_queue.clear()
+
+        # 3. Máy đang chờ reboot → bỏ qua không gửi trùng
+        app.reboot_tracker.mark("u1", timeout=45.0)
+        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
+            BB_RB, "run_capture"
+        ) as cap:
+            self.assertFalse(app.reboot_single_device("u1"))
+            self.assertEqual(0, cap.call_count)
+        app.reboot_tracker.clear("u1")
+
+        # 4. Máy nhàn rỗi → gửi lệnh restart đúng cho u1 và khóa reboot_tracker
+        app.rows = {}
+        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ), patch.object(BB_RB, "run_capture", return_value=(0, "Restarting device.")) as cap:
+            self.assertTrue(app.reboot_single_device("u1"))
+            cap.assert_called_once_with(["idevicediagnostics.exe", "-u", "u1", "restart"], timeout=15)
+        self.assertTrue(app.reboot_tracker.is_waiting("u1"))
+        self.assertEqual({}, app.operations.snapshot())
+
+    def test_device_card_highlights_ios_27_differently_from_ios_26(self):
+        """iOS 27+ hiển thị màu vàng cam nổi bật khác với iOS 26 (trắng sáng) và tự cập nhật khi đổi trạng thái."""
+        self.assertEqual(BB_RB.COLOR_TEXT_WHITE, BB_RB._ios_version_color("26.6.1"))
+        self.assertEqual(BB_RB.COLOR_IOS_27_ACCENT, BB_RB._ios_version_color("27.0"))
+        self.assertEqual(BB_RB.COLOR_IOS_27_ACCENT, BB_RB._ios_version_color("27.1.2"))
+
+        fake_app = types.SimpleNamespace(_check_device_ipa_match=lambda _u: (False, ""))
+        root = BB_RB.tk.Tk()
+        root.withdraw()
+        try:
+            card26 = BB_RB.DeviceCard(
+                root, "u26",
+                {"name": "iPhone", "ios": "26.6.1", "model": "iPhone13,1", "ecid": "1", "trusted": True},
+                app_ref=fake_app,
+            )
+            card27 = BB_RB.DeviceCard(
+                root, "u27",
+                {"name": "iPhone", "ios": "27.0.1", "model": "iPhone13,1", "ecid": "2", "trusted": True},
+                app_ref=fake_app,
+            )
+            self.assertEqual(BB_RB.COLOR_TEXT_WHITE, str(card26.lbl_ios.cget("fg")))
+            self.assertEqual(BB_RB.COLOR_IOS_27_ACCENT, str(card27.lbl_ios.cget("fg")))
+            self.assertEqual(" • iOS 27.0.1", str(card27.lbl_ios.cget("text")))
+
+            # Khôi phục từ iOS '?' sang iOS 27.0 phải đổi sang màu nổi bật
+            card26.update_trust_status(True, {"name": "iPhone", "ios": "27.0", "trusted": True})
+            self.assertEqual(BB_RB.COLOR_IOS_27_ACCENT, str(card26.lbl_ios.cget("fg")))
+
+            # Khi Not Trust thì ẩn phần iOS
+            card26.update_trust_status(False, {"name": "iPhone", "ios": "27.0", "trusted": False})
+            self.assertEqual("", str(card26.lbl_ios.cget("text")))
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

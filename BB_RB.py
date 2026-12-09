@@ -78,6 +78,17 @@ COLOR_EMERALD_MAIN = "#059669"      # Emerald chính (techEmerald-600)
 COLOR_EMERALD_BG = "#064E3B"        # Nền Emerald tối (badges)
 COLOR_BLUE_MAIN = "#2563EB"         # Blue chính (brand button, restore B->A)
 COLOR_RED_ERR = "#EF4444"           # Red cảnh báo / Not trust
+COLOR_IOS_27_ACCENT = "#FBBF24"     # Vàng cam nổi bật phân biệt iOS 27+ với iOS 26
+
+
+def _ios_version_color(ios_str):
+    """Phân biệt màu chữ phiên bản iOS trên thẻ thiết bị: iOS 27+ vàng cam, thấp hơn trắng sáng."""
+    try:
+        if parse_ios_ver(str(ios_str or ""))[0] >= 27:
+            return COLOR_IOS_27_ACCENT
+    except Exception:
+        pass
+    return COLOR_TEXT_WHITE
 
 # ================== HỆ THỐNG ICON SEGOE MDL2 ASSETS (CHÍNH THỨC CỦA WINDOWS) ==================
 FONT_MDL2 = "Segoe MDL2 Assets"
@@ -942,17 +953,25 @@ class DeviceCard(tk.Frame):
             icon_color = COLOR_RED_ERR
             title_txt = f"{info.get('name', 'iPhone')} • NOT TRUST"
             title_color = COLOR_RED_ERR
+            ios_txt = ""
+            ios_color = COLOR_TEXT_WHITE
         else:
             icon_char = Icons.PHONE
             icon_color = COLOR_CYAN_ACCENT
-            title_txt = f"{info.get('name', 'iPhone')} • iOS {info.get('ios', '?')}"
+            ios_ver = info.get('ios', '?')
+            title_txt = f"{info.get('name', 'iPhone')}"
             title_color = COLOR_TEXT_WHITE
+            ios_txt = f" • iOS {ios_ver}"
+            ios_color = _ios_version_color(ios_ver)
 
         self.lbl_icon = tk.Label(top_row, text=icon_char, font=(FONT_MDL2, 10), fg=icon_color, bg=COLOR_CARD_BG)
         self.lbl_icon.pack(side="left", padx=(0, 5))
 
         self.lbl_top = tk.Label(top_row, text=title_txt, font=("Segoe UI", 10, "bold"), fg=title_color, bg=COLOR_CARD_BG, anchor="w")
         self.lbl_top.pack(side="left")
+
+        self.lbl_ios = tk.Label(top_row, text=ios_txt, font=("Segoe UI", 10, "bold"), fg=ios_color, bg=COLOR_CARD_BG, anchor="w")
+        self.lbl_ios.pack(side="left")
 
         # Slot Badge (Góc phải)
         if self.has_matched_ipa:
@@ -971,6 +990,37 @@ class DeviceCard(tk.Frame):
                                  highlightbackground=slot_badge_border, highlightthickness=1,
                                  padx=4, pady=0)
         self.lbl_slot.pack(side="right")
+
+        # Nút Reboot riêng cho từng thiết bị (đặt ngay cạnh badge Slot)
+        # Chỉ bật khi máy nhàn rỗi; tự khóa & làm mờ khi đang Restore/Backup/Activate/...
+        self._reboot_enabled = True
+        self.btn_reboot = tk.Button(
+            top_row,
+            text="↻ Reboot",
+            font=("Segoe UI", 7, "bold"),
+            fg=COLOR_CYAN_ACCENT,
+            disabledforeground=COLOR_TEXT_DIM,
+            bg=COLOR_BTN_ELEVATED,
+            activebackground=COLOR_WHITE_BORDER,
+            activeforeground=COLOR_TEXT_WHITE,
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            highlightbackground=COLOR_BORDER_LIGHT,
+            highlightthickness=1,
+            padx=4,
+            pady=0,
+            command=self._trigger_single_reboot,
+        )
+        self.btn_reboot.pack(side="right", padx=(0, 4))
+        self.btn_reboot.bind(
+            "<Enter>",
+            lambda _e: self.btn_reboot.config(bg="#334155", fg=COLOR_TEXT_WHITE) if self._reboot_enabled else None,
+        )
+        self.btn_reboot.bind(
+            "<Leave>",
+            lambda _e: self.btn_reboot.config(bg=COLOR_BTN_ELEVATED, fg=COLOR_CYAN_ACCENT) if self._reboot_enabled else None,
+        )
 
         # Dòng 2: Model & ECID tinh gọn 1 dòng duy nhất màu Tech Cyan
         ecid_str = info.get('ecid', '—') or '—'
@@ -1102,6 +1152,40 @@ class DeviceCard(tk.Frame):
         if self.app_ref:
             self.app_ref._launch_devmode(self.udid)
 
+    def _trigger_single_reboot(self):
+        if not getattr(self, "_reboot_enabled", True):
+            return
+        if self.app_ref and hasattr(self.app_ref, "reboot_single_device"):
+            self.app_ref.reboot_single_device(self.udid)
+
+    def set_reboot_enabled(self, enabled):
+        enabled = bool(enabled)
+        if self.app_ref and hasattr(self.app_ref, "_is_ui_thread") and not self.app_ref._is_ui_thread():
+            self.app_ref._post_ui(self.set_reboot_enabled, enabled)
+            return
+        if getattr(self, "_reboot_enabled", None) == enabled:
+            return
+        self._reboot_enabled = enabled
+        try:
+            if not self.winfo_exists() or not hasattr(self, "btn_reboot") or not self.btn_reboot.winfo_exists():
+                return
+            if enabled:
+                self.btn_reboot.config(
+                    state="normal",
+                    fg=COLOR_CYAN_ACCENT,
+                    bg=COLOR_BTN_ELEVATED,
+                    cursor="hand2",
+                )
+            else:
+                self.btn_reboot.config(
+                    state="disabled",
+                    fg=COLOR_TEXT_DIM,
+                    bg=COLOR_SUB_BG,
+                    cursor="arrow",
+                )
+        except Exception:
+            pass
+
     def update_trust_status(self, is_trusted, info):
         self.info = info
         if not is_trusted:
@@ -1110,6 +1194,8 @@ class DeviceCard(tk.Frame):
                 self.lbl_icon.config(text=Icons.WARNING, fg=COLOR_RED_ERR)
             title_txt = f"{info.get('name', 'iPhone')} • NOT TRUST"
             title_color = COLOR_RED_ERR
+            ios_txt = ""
+            ios_color = COLOR_TEXT_WHITE
             step_txt = f"{Icons.WARNING}  BẤM TIN CẬY"
             step_fg = COLOR_RED_ERR
         else:
@@ -1119,12 +1205,17 @@ class DeviceCard(tk.Frame):
                 self.configure(highlightbackground="#374151", highlightthickness=1)
             if hasattr(self, "lbl_icon") and self.lbl_icon.winfo_exists():
                 self.lbl_icon.config(text=Icons.PHONE, fg=COLOR_CYAN_ACCENT)
-            title_txt = f"{info.get('name', 'iPhone')} • iOS {info.get('ios', '?')}"
+            ios_ver = info.get('ios', '?')
+            title_txt = f"{info.get('name', 'iPhone')}"
             title_color = COLOR_TEXT_WHITE
+            ios_txt = f" • iOS {ios_ver}"
+            ios_color = _ios_version_color(ios_ver)
             step_txt = "Sẵn sàng"
             step_fg = COLOR_EMERALD_ACCENT
 
         self.lbl_top.config(text=title_txt, fg=title_color)
+        if hasattr(self, "lbl_ios") and self.lbl_ios.winfo_exists():
+            self.lbl_ios.config(text=ios_txt, fg=ios_color)
         self.lbl_step.config(text=step_txt, fg=step_fg, bg=COLOR_CARD_BG)
 
     def set_pct(self, p):
@@ -2243,6 +2334,9 @@ class App(tk.Tk):
     # ================== LOGIC SET LANGUAGE / LOCALE WORKER (LỆNH TRỰC TIẾP CHỦ ĐỘNG) ==================
     def _begin_operation(self, udid, kind):
         if self.operations.begin(udid, kind):
+            row = getattr(self, "rows", {}).get(udid)
+            if row and hasattr(row, "set_reboot_enabled"):
+                row.set_reboot_enabled(False)
             return True
         current = self.operations.snapshot().get(udid, "tác vụ khác")
         self.log(udid, f"Bỏ qua {kind}: thiết bị đang chạy {current}.", is_err=True)
@@ -2904,6 +2998,56 @@ class App(tk.Tk):
             daemon=True,
         ).start()
         return True
+
+    def _device_busy_reason_unlocked(self, udid, now=None):
+        """Trả về tên tác vụ đang chạy trên thiết bị, hoặc None nếu máy đang nhàn rỗi."""
+        operations = getattr(self, "operations", None)
+        if operations is not None:
+            op_kind = operations.snapshot().get(udid)
+            if op_kind:
+                return op_kind
+        if udid in getattr(self, "active_restores", ()):
+            return "restore"
+        if udid in getattr(self, "active_backups", ()):
+            return "backup"
+        if udid in getattr(self, "active_activates", ()):
+            return "activate"
+        if any(job[0] == udid for job in getattr(self, "auto_activate_queue", ())):
+            return "auto_activate"
+        tracker = getattr(self, "reboot_tracker", None)
+        if tracker is not None and tracker.is_waiting(udid, now=now):
+            return "reboot"
+        if udid in getattr(self, "_reboot_hidden_cards", ()):
+            return "reboot"
+        return None
+
+    def _device_busy_reason(self, udid):
+        lock = getattr(self, "lock", None)
+        if lock is not None:
+            with lock:
+                return App._device_busy_reason_unlocked(self, udid)
+        return App._device_busy_reason_unlocked(self, udid)
+
+    def reboot_single_device(self, udid):
+        """Khởi động lại riêng 1 thiết bị từ nút Reboot trên thẻ thiết bị (chỉ khi máy nhàn rỗi)."""
+        if not self._require_license():
+            return False
+        busy_reason = App._device_busy_reason(self, udid)
+        if busy_reason:
+            row = getattr(self, "rows", {}).get(udid)
+            if row and hasattr(row, "set_reboot_enabled"):
+                row.set_reboot_enabled(False)
+            self.log(
+                udid,
+                f"⛔ Chặn Reboot: thiết bị đang chạy {busy_reason}. Chỉ cho phép Reboot khi máy nhàn rỗi.",
+                is_warn=True,
+            )
+            return False
+        exe = which_tool("idevicediagnostics")
+        if not exe:
+            messagebox.showerror("Khởi động lại", "Không tìm thấy công cụ idevicediagnostics.exe.")
+            return False
+        return self._launch_power_worker(udid, "restart", "reboot", self._reboot_worker)
 
     def batch_reboot_all(self):
         """Khởi động lại toàn bộ dàn máy đang cắm."""
@@ -5238,6 +5382,12 @@ class App(tk.Tk):
                     self._refresh_ipa_list()
             else:
                 self._update_all_cards_ipa_status()
+
+            for u, card in self.rows.items():
+                if hasattr(card, "set_reboot_enabled"):
+                    card.set_reboot_enabled(
+                        App._device_busy_reason_unlocked(self, u, now=now_ts) is None
+                    )
 
             dev_cnt = len(self.rows)
             # Thẻ của máy đang reboot vẫn được giữ lại, nhưng bộ đếm phải phản ánh
