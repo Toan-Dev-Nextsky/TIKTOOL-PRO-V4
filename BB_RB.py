@@ -91,7 +91,7 @@ def _ios_version_color(ios_str):
     return COLOR_TEXT_WHITE
 
 
-STORAGE_WARN_USED_GB = 38.0
+STORAGE_WARN_USED_GB = 36.0
 STORAGE_WARN_FREE_GB = 15.0
 
 

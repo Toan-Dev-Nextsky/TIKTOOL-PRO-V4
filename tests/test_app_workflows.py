@@ -3124,15 +3124,15 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         )
 
     def test_device_storage_usage_parsing_and_card_warning_badge(self):
-        """Đọc dung lượng thực từ com.apple.disk_usage và tô cảnh báo đỏ trên DeviceCard khi nặng (>=38GB hoặc trống <15GB)."""
+        """Đọc dung lượng thực từ com.apple.disk_usage và tô cảnh báo đỏ trên DeviceCard khi nặng (>=36GB hoặc trống <15GB)."""
         sample_fast = (
-            "AmountDataAvailable: 20100000000\n"
+            "AmountDataAvailable: 23100000000\n"
             "TotalDataAvailable: 35000000000\n"
             "TotalDataCapacity: 56100000000\n"
             "TotalDiskCapacity: 64000000000\n"
         )
         sample_heavy = (
-            "AmountDataAvailable: 14100000000\n"
+            "AmountDataAvailable: 20100000000\n"
             "TotalDataAvailable: 43726135296\n"
             "TotalDataCapacity: 56100000000\n"
             "TotalDiskCapacity: 64000000000\n"
@@ -3146,15 +3146,15 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             st_heavy = BB_RB.get_device_storage_usage("u_heavy")
             st_err = BB_RB.get_device_storage_usage("u_err")
 
-        self.assertEqual({"used_gb": 36.0, "total_gb": 64, "free_gb": 20.1}, st_fast)
-        self.assertEqual({"used_gb": 42.0, "total_gb": 64, "free_gb": 14.1}, st_heavy)
+        self.assertEqual({"used_gb": 33.0, "total_gb": 64, "free_gb": 23.1}, st_fast)
+        self.assertEqual({"used_gb": 36.0, "total_gb": 64, "free_gb": 20.1}, st_heavy)
         self.assertIsNone(st_err)
 
         txt_f, fg_f, bg_f, _ = BB_RB._format_storage_badge(st_fast)
         txt_h, fg_h, bg_h, _ = BB_RB._format_storage_badge(st_heavy)
-        self.assertEqual("36/64GB", txt_f)
+        self.assertEqual("33/64GB", txt_f)
         self.assertEqual("#94A3B8", fg_f)
-        self.assertEqual("42/64GB", txt_h)
+        self.assertEqual("36/64GB", txt_h)
         self.assertEqual("#FCA5A5", fg_h)
         self.assertEqual("#450A0A", bg_h)
 
@@ -3172,7 +3172,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 True,
                 {"name": "iPhone", "model": "iPhone13,1", "ios": "26.6.1", "ecid": "123", "trusted": True, "storage": st_heavy},
             )
-            self.assertEqual("42/64GB", str(card_untrusted.lbl_storage.cget("text")))
+            self.assertEqual("36/64GB", str(card_untrusted.lbl_storage.cget("text")))
             self.assertEqual("#FCA5A5", str(card_untrusted.lbl_storage.cget("fg")))
 
             card_fast = BB_RB.DeviceCard(
@@ -3180,7 +3180,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 "00008101-001038C03AC0001E",
                 {"name": "iPhone", "model": "iPhone13,1", "ios": "26.6.1", "ecid": "456", "trusted": True, "storage": st_fast},
             )
-            self.assertEqual("36/64GB", str(card_fast.lbl_storage.cget("text")))
+            self.assertEqual("33/64GB", str(card_fast.lbl_storage.cget("text")))
             self.assertEqual("#94A3B8", str(card_fast.lbl_storage.cget("fg")))
         finally:
             root.destroy()
