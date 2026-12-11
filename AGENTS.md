@@ -41,3 +41,8 @@ TIKTOOL PRO V4 (`BB_RB.py`) is a Windows Tkinter/ttk desktop application for man
 - Device cards grid displays a minimum of 4 columns (`_grid_cols = 4`, `_calculate_columns`) across standard screen sizes and window widths (< 1750px) to prevent vertical overflow for 14-16 device farms.
 - Responsive scaling: 4 columns (< 1750px), 5 columns (1750px - 2200px), 6 columns (>= 2200px).
 - Device card inner text: `lbl_sub` uses `Consolas 8` for Model/ECID, and `udid_short` formats intelligently so lines never overflow in 4 columns.
+
+## iOS 27+ Batch Reboot & Auto-Reboot (Updated 2026-12-11)
+- **Manual Batch Reboot**: `btn_reboot_ios27` (`↻ Reboot iOS 27 (N)`) in `frame_log_head` calls `batch_reboot_ios27`, rebooting only idle iOS 27+ devices (`_idle_ios27_udids_unlocked`). Per-card reboot buttons were removed.
+- **Post-Restore Auto-Reboot** (`autoRebootIos27`, default `False`): `chk_auto_reboot_ios27` triggers `_run_post_restore_ios27_reboot_batch` **only after pure Restore** (`not auto_activate`). Batch/Auto Activate never triggers auto-reboot because iOS 27+ does not lose TikTok when activated.
+- **Simultaneous Execution & Lockdownd Retry**: `_run_post_restore_ios27_reboot_batch` waits until all iOS 27+ devices from the Restore batch clear `reboot_tracker` (with `POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS = 35.0` straggler timeout) before firing `restart` simultaneously. `_reboot_worker` retries up to 3 times (2s delay) on transient `lockdownd` / `error code -5` errors.

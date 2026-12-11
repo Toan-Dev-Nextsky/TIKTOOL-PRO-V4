@@ -2,6 +2,14 @@
 
 Tất cả những thay đổi và nâng cấp quan trọng của dự án được ghi nhận đầy đủ tại đây.
 
+## [Nút Reboot nhanh iOS 27 & Tự Reboot iOS 27 đồng loạt sau Restore] - 2026-12-11
+
+- **Gỡ nút Reboot riêng trên từng thẻ thiết bị**: Bỏ `DeviceCard.btn_reboot`, `set_reboot_enabled`, `_trigger_single_reboot`, `reboot_single_device`, và giữ lại phần bảo vệ trạng thái bận `_device_busy_reason_unlocked` cho thao tác reboot hàng loạt.
+- **Thêm nút `↻ Reboot iOS 27 (N)`** (`App.btn_reboot_ios27`, `batch_reboot_ios27`) ở góc phải thanh tiêu đề `❯_ NHẬT KÝ HỆ THỐNG`: tự đếm số máy iOS 27+ đang nhàn rỗi (`_idle_ios27_udids_unlocked`) và bấm một lần để khởi động lại toàn bộ máy iOS 27+ rảnh, bỏ qua iOS 26 và máy đang bận.
+- **Thêm checkbox `Tự Reboot iOS 27`** (`chk_auto_reboot_ios27`, khóa `autoRebootIos27`, mặc định `False`, lưu trong `settings.json`): chỉ kích hoạt khi chạy **Restore thuần** (tắt Auto Activate / Web App + Activate / Chặn Update + Activate) vì iOS 27 chạy Batch Activate không bị mất TikTok.
+- **Khởi động lại đồng loạt & tự retry `lockdownd`**: `_run_post_restore_ios27_reboot_batch` đợi tất cả máy iOS 27+ trong đợt Restore kết nối lại và sáng đèn (hết `reboot_tracker`, tối đa chờ máy rớt cáp `POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS = 35s`) rồi mới gửi lệnh `idevicediagnostics restart` đồng loạt; `_reboot_worker` tự thử lại tối đa 3 lần (cách nhau 2s) nếu gặp lỗi thoáng qua `lockdownd` (`error code -5`).
+- **Kiểm thử**: Bổ sung unit test trong `BugFixAuditRegressionTests` ([tests/test_app_workflows.py](file:///c:/TIKTOOL%20PRO%20V4/tests/test_app_workflows.py)); `python -m py_compile BB_RB.py` sạch và **180/180 unit tests PASS** (`settings.json` giữ nguyên SHA-256).
+
 ## [Nút Reboot riêng từng máy & Màu phân biệt iOS 27+] - 2026-12-09
 
 - Thêm nút `↻ Reboot` (`DeviceCard.btn_reboot`) ngay cạnh badge `Slot` trên từng thẻ thiết bị, gọi `App.reboot_single_device(udid)` để khởi động lại riêng máy đó mà không ảnh hưởng các máy khác.

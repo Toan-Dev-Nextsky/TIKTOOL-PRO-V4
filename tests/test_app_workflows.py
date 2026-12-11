@@ -2749,125 +2749,6 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             events,
         )
 
-    def test_device_card_reboot_button_and_single_device_reboot_guards(self):
-        """Nút Reboot trên từng DeviceCard gọi reboot_single_device đúng UDID và chặn khi máy đang bận/reboot."""
-        clicked = []
-        fake_app = types.SimpleNamespace(
-            _check_device_ipa_match=lambda _u: (False, ""),
-            reboot_single_device=lambda u: clicked.append(u) or True,
-        )
-        root = BB_RB.tk.Tk()
-        root.withdraw()
-        try:
-            card = BB_RB.DeviceCard(
-                root,
-                "00008101-001148EA0A2A001E",
-                {"name": "iPhone", "ios": "26.6.1", "model": "iPhone13,1", "ecid": "123", "trusted": True},
-                app_ref=fake_app,
-            )
-            self.assertTrue(hasattr(card, "btn_reboot"))
-            card.btn_reboot.invoke()
-            self.assertEqual(["00008101-001148EA0A2A001E"], clicked)
-
-            # Khóa nút khi máy bận → state=disabled và bấm không gọi reboot
-            card.set_reboot_enabled(False)
-            self.assertEqual("disabled", str(card.btn_reboot.cget("state")))
-            card.btn_reboot.invoke()
-            card._trigger_single_reboot()
-            self.assertEqual(["00008101-001148EA0A2A001E"], clicked)
-
-            # Mở lại khi máy nhàn rỗi
-            card.set_reboot_enabled(True)
-            self.assertEqual("normal", str(card.btn_reboot.cget("state")))
-            card.btn_reboot.invoke()
-            self.assertEqual(["00008101-001148EA0A2A001E"] * 2, clicked)
-        finally:
-            root.destroy()
-
-        # Kiểm tra logic bảo vệ trong App.reboot_single_device
-        messages = []
-        reboot_btn_states = []
-        fake_row = types.SimpleNamespace(set_reboot_enabled=lambda val: reboot_btn_states.append(val))
-        app = types.SimpleNamespace(
-            lock=threading.Lock(),
-            operations=BB_RB.OperationRegistry(),
-            active_restores=set(),
-            active_backups=set(),
-            active_activates=set(),
-            auto_activate_queue=[],
-            reboot_tracker=RebootTracker(),
-            _reboot_hidden_cards=set(),
-            rows={"u1": fake_row},
-            _require_license=lambda: True,
-            log=lambda *args, **kwargs: messages.append((args, kwargs)),
-        )
-        app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
-        app._launch_power_worker = types.MethodType(BB_RB.App._launch_power_worker, app)
-        app._reboot_worker = types.MethodType(BB_RB.App._reboot_worker, app)
-        app.reboot_single_device = types.MethodType(BB_RB.App.reboot_single_device, app)
-
-        # 1. Thiếu idevicediagnostics.exe → báo lỗi, không chạy
-        with patch.object(BB_RB, "which_tool", return_value=None), patch.object(
-            BB_RB.messagebox, "showerror"
-        ) as err_box:
-            self.assertFalse(app.reboot_single_device("u1"))
-            self.assertEqual(1, err_box.call_count)
-
-        # 2. Máy đang Restore (operations + active_restores) → chặn & khóa nút
-        self.assertTrue(app._begin_operation("u1", "restore"))
-        self.assertEqual([False], reboot_btn_states)
-        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
-            BB_RB.threading, "Thread", _ImmediateThread
-        ), patch.object(BB_RB, "run_capture") as cap:
-            self.assertFalse(app.reboot_single_device("u1"))
-            self.assertEqual(0, cap.call_count)
-        app.operations.end("u1", "restore")
-
-        # 2b. Máy đang Backup (active_backups) → chặn ngay cả khi operations chưa có
-        app.active_backups.add("u1")
-        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
-            BB_RB, "run_capture"
-        ) as cap:
-            self.assertFalse(app.reboot_single_device("u1"))
-            self.assertEqual(0, cap.call_count)
-        app.active_backups.discard("u1")
-
-        # 2c. Máy đang Restore trong active_restores hoặc chờ Auto Activate → chặn
-        app.active_restores.add("u1")
-        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
-            BB_RB, "run_capture"
-        ) as cap:
-            self.assertFalse(app.reboot_single_device("u1"))
-            self.assertEqual(0, cap.call_count)
-        app.active_restores.discard("u1")
-
-        app.auto_activate_queue.append(("u1", True, "ja_JP|ja", True, (), False))
-        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
-            BB_RB, "run_capture"
-        ) as cap:
-            self.assertFalse(app.reboot_single_device("u1"))
-            self.assertEqual(0, cap.call_count)
-        app.auto_activate_queue.clear()
-
-        # 3. Máy đang chờ reboot → bỏ qua không gửi trùng
-        app.reboot_tracker.mark("u1", timeout=45.0)
-        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
-            BB_RB, "run_capture"
-        ) as cap:
-            self.assertFalse(app.reboot_single_device("u1"))
-            self.assertEqual(0, cap.call_count)
-        app.reboot_tracker.clear("u1")
-
-        # 4. Máy nhàn rỗi → gửi lệnh restart đúng cho u1 và khóa reboot_tracker
-        app.rows = {}
-        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
-            BB_RB.threading, "Thread", _ImmediateThread
-        ), patch.object(BB_RB, "run_capture", return_value=(0, "Restarting device.")) as cap:
-            self.assertTrue(app.reboot_single_device("u1"))
-            cap.assert_called_once_with(["idevicediagnostics.exe", "-u", "u1", "restart"], timeout=15)
-        self.assertTrue(app.reboot_tracker.is_waiting("u1"))
-        self.assertEqual({}, app.operations.snapshot())
-
     def test_device_card_highlights_ios_27_differently_from_ios_26(self):
         """iOS 27+ hiển thị màu vàng cam nổi bật khác với iOS 26 (trắng sáng) và tự cập nhật khi đổi trạng thái."""
         self.assertEqual(BB_RB.COLOR_TEXT_WHITE, BB_RB._ios_version_color("26.6.1"))
@@ -2901,6 +2782,346 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             self.assertEqual("", str(card26.lbl_ios.cget("text")))
         finally:
             root.destroy()
+
+    def test_batch_reboot_ios27_reboots_only_idle_ios27_devices_and_updates_button(self):
+        """Nút Reboot iOS 27 chỉ reboot máy iOS 27+ đang nhàn rỗi, bỏ qua iOS 26 và máy đang bận."""
+        messages = []
+        root = BB_RB.tk.Tk()
+        root.withdraw()
+        try:
+            btn = BB_RB.tk.Button(root, text="↻ Reboot iOS 27 (0)", state="disabled")
+            def _mock_card(ios_ver):
+                return types.SimpleNamespace(
+                    info={"ios": ios_ver, "trusted": True},
+                    push_step=lambda *_a, **_kw: None,
+                    set_pct=lambda *_a, **_kw: None,
+                )
+
+            app = types.SimpleNamespace(
+                lock=threading.Lock(),
+                operations=BB_RB.OperationRegistry(),
+                active_restores={"u27_restoring"},
+                active_backups=set(),
+                active_activates=set(),
+                auto_activate_queue=[],
+                reboot_tracker=RebootTracker(),
+                _reboot_hidden_cards=set(),
+                btn_reboot_ios27=btn,
+                _reboot_ios27_state=(False, 0),
+                rows={
+                    "u26": _mock_card("26.6.1"),
+                    "u27_idle_1": _mock_card("27.0"),
+                    "u27_idle_2": _mock_card("27.1.2"),
+                    "u27_restoring": _mock_card("27.0"),
+                    "u27_backup": _mock_card("27.0"),
+                    "u27_rebooting": _mock_card("27.0"),
+                },
+                _require_license=lambda: True,
+                _is_ui_thread=lambda: True,
+                log=lambda *args, **kwargs: messages.append((args, kwargs)),
+            )
+            app.operations.begin("u27_backup", "backup")
+            app.reboot_tracker.mark("u27_rebooting", timeout=45.0)
+            app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
+            app._launch_power_worker = types.MethodType(BB_RB.App._launch_power_worker, app)
+            app._reboot_worker = types.MethodType(BB_RB.App._reboot_worker, app)
+            app.batch_reboot_ios27 = types.MethodType(BB_RB.App.batch_reboot_ios27, app)
+
+            with app.lock:
+                idle_27 = BB_RB.App._idle_ios27_udids_unlocked(app)
+            self.assertEqual(["u27_idle_1", "u27_idle_2"], idle_27)
+
+            BB_RB.App._update_reboot_ios27_button(app, len(idle_27))
+            self.assertEqual("normal", str(btn.cget("state")))
+            self.assertEqual("↻ Reboot iOS 27 (2)", str(btn.cget("text")))
+
+            BB_RB.App._update_reboot_ios27_button(app, 0)
+            self.assertEqual("disabled", str(btn.cget("state")))
+            self.assertEqual("↻ Reboot iOS 27 (0)", str(btn.cget("text")))
+
+            # Phục hồi state=normal (2) rồi bấm Reboot iOS 27
+            BB_RB.App._update_reboot_ios27_button(app, 2)
+            with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
+                BB_RB.threading, "Thread", _ImmediateThread
+            ), patch.object(BB_RB, "run_capture", return_value=(0, "Restarting device.")) as cap:
+                ok = app.batch_reboot_ios27()
+
+            self.assertTrue(ok)
+            self.assertEqual(
+                [
+                    ["idevicediagnostics.exe", "-u", "u27_idle_1", "restart"],
+                    ["idevicediagnostics.exe", "-u", "u27_idle_2", "restart"],
+                ],
+                [c.args[0] for c in cap.call_args_list],
+            )
+            self.assertTrue(app.reboot_tracker.is_waiting("u27_idle_1"))
+            self.assertTrue(app.reboot_tracker.is_waiting("u27_idle_2"))
+            self.assertFalse(app.reboot_tracker.is_waiting("u26"))
+            self.assertEqual("disabled", str(btn.cget("state")))
+            self.assertEqual("↻ Reboot iOS 27 (0)", str(btn.cget("text")))
+        finally:
+            root.destroy()
+
+    def test_auto_reboot_ios27_after_restore_waits_for_usb_and_reboots_once_without_touching_busy(self):
+        """Tự Reboot iOS 27 sau Restore thuần không đợi 100s: đợi máy hết chu kỳ reboot lần 1 là reboot ngay, bỏ qua máy bận."""
+        messages = []
+        app = types.SimpleNamespace(
+            lock=threading.Lock(),
+            operations=BB_RB.OperationRegistry(),
+            active_restores=set(),
+            active_backups=set(),
+            active_activates=set(),
+            auto_activate_queue=[],
+            reboot_tracker=RebootTracker(),
+            _reboot_hidden_cards=set(),
+            var_auto_reboot_ios27=_Value(True),
+            rows={
+                "u27_ok": types.SimpleNamespace(
+                    info={"ios": "27.0", "trusted": True},
+                    push_step=lambda *_a, **_kw: None,
+                    set_pct=lambda *_a, **_kw: None,
+                ),
+                "u27_busy": types.SimpleNamespace(
+                    info={"ios": "27.1", "trusted": True},
+                    push_step=lambda *_a, **_kw: None,
+                    set_pct=lambda *_a, **_kw: None,
+                ),
+            },
+            _require_license=lambda: True,
+            log=lambda *args, **kwargs: messages.append((args, kwargs)),
+        )
+        app.operations.begin("u27_busy", "activate")
+        # u27_ok đang ở chu kỳ reboot lần 1 sau Restore; ở nhịp poll thứ 2 mới cắm lại + Trust xong
+        app.reboot_tracker.mark("u27_ok", timeout=135.0)
+        app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
+        app._launch_power_worker = types.MethodType(BB_RB.App._launch_power_worker, app)
+        app._reboot_worker = types.MethodType(BB_RB.App._reboot_worker, app)
+
+        poll_calls = [0]
+
+        def fake_connected(timeout=8):
+            poll_calls[0] += 1
+            if poll_calls[0] == 2:
+                app.reboot_tracker.clear("u27_ok")
+            return ["u27_ok", "u27_busy"]
+
+        sleeps = []
+        with patch.object(BB_RB, "POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL", 0), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_REBOOT_MAX_CHECKS", 3
+        ), patch.object(
+            BB_RB.time, "sleep", side_effect=sleeps.append
+        ), patch.object(
+            BB_RB, "get_connected_udids", side_effect=fake_connected
+        ), patch.object(
+            BB_RB, "which_tool", return_value="idevicediagnostics.exe"
+        ), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ), patch.object(
+            BB_RB, "run_capture", return_value=(0, "Restarting device.")
+        ) as cap:
+            BB_RB.App._run_post_restore_ios27_reboot_batch(app, ["u27_ok", "u27_busy"])
+
+        self.assertEqual(2, poll_calls[0])
+        self.assertEqual([0], sleeps)
+        self.assertEqual(
+            [(["idevicediagnostics.exe", "-u", "u27_ok", "restart"],)],
+            [c.args for c in cap.call_args_list],
+        )
+        self.assertTrue(app.reboot_tracker.is_waiting("u27_ok"))
+        self.assertFalse(app.reboot_tracker.is_waiting("u27_busy"))
+
+        # Khi tắt checkbox Tự Reboot iOS 27 → không gửi bất kỳ lệnh reboot nào
+        app.reboot_tracker.clear("u27_ok")
+        app.var_auto_reboot_ios27 = _Value(False)
+        with patch.object(BB_RB, "POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL", 0), patch.object(
+            BB_RB.time, "sleep"
+        ), patch.object(BB_RB, "run_capture") as cap2:
+            BB_RB.App._run_post_restore_ios27_reboot_batch(app, ["u27_ok"])
+        self.assertEqual(0, cap2.call_count)
+
+    def test_auto_reboot_ios27_does_not_reboot_after_batch_activate(self):
+        """Dù đang bật Tự Reboot iOS 27, khi chạy Batch Activate / Auto Activate thì KHÔNG tự reboot (iOS 27 không bị mất TikTok)."""
+        self.assertIs(False, BB_RB.DEFAULT_SETTINGS["autoRebootIos27"])
+
+        app = make_worker_app()
+        app.var_set_lang_after_active = _Value(False)
+        app.var_lang_locale = _Value("ja_JP|ja")
+        app.var_auto_reboot_ios27 = _Value(True)
+        app.operations = BB_RB.OperationRegistry()
+        app.reboot_tracker = RebootTracker()
+        app._reboot_hidden_cards = set()
+        app._require_license = lambda: True
+        app._pending_restore_reboot_ios27 = ["u27"]
+        app.rows = {
+            "u26": types.SimpleNamespace(
+                info={"ios": "26.6.1", "trusted": True},
+                push_step=lambda *_a, **_kw: None,
+                set_pct=lambda *_a, **_kw: None,
+                set_task=lambda *_a, **_kw: None,
+            ),
+            "u27": types.SimpleNamespace(
+                info={"ios": "27.2", "trusted": True},
+                push_step=lambda *_a, **_kw: None,
+                set_pct=lambda *_a, **_kw: None,
+                set_task=lambda *_a, **_kw: None,
+            ),
+        }
+        app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
+        app._launch_power_worker = types.MethodType(BB_RB.App._launch_power_worker, app)
+        app._reboot_worker = types.MethodType(BB_RB.App._reboot_worker, app)
+
+        app.active_activates.update(["u26", "u27"])
+        app.operations.begin("u26", "activate")
+        app.operations.begin("u27", "activate")
+
+        runner = _FakeProcessRunner([cmd_result(0, '"ok"'), cmd_result(0, '"ok"')])
+        with patch.object(BB_RB, "which_tool", return_value="tool.exe"), patch.object(
+            BB_RB, "_fixed_ios_exe", return_value="ios.exe"
+        ), patch.object(BB_RB, "_ios_usable", return_value=(True, "ios.exe")), patch.object(
+            BB_RB, "PROCESS_RUNNER", runner
+        ), patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
+            BB_RB.time, "sleep"
+        ), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ), patch.object(
+            BB_RB,
+            "run_capture",
+            side_effect=[
+                (0, "activated"), (0, "Activated"), (0, "Activated"),  # u26 activate + verify x2
+                (0, "activated"), (0, "Activated"), (0, "Activated"),  # u27 activate + verify x2
+            ],
+        ) as cap:
+            ok_26 = BB_RB.App._batch_activate_worker(app, "u26", False, "ja_JP|ja", True, "activate")
+            ok_27 = BB_RB.App._batch_activate_worker(app, "u27", False, "ja_JP|ja", True, "activate")
+
+        self.assertTrue(ok_26)
+        self.assertTrue(ok_27)
+        restart_calls = [c.args[0] for c in cap.call_args_list if c.args[0][-1] == "restart"]
+        self.assertEqual([], restart_calls)
+        self.assertFalse(app.reboot_tracker.is_waiting("u27"))
+        self.assertFalse(app.reboot_tracker.is_waiting("u26"))
+        self.assertEqual([], app._pending_restore_reboot_ios27)
+        self.assertEqual({}, app.operations.snapshot())
+
+    def test_auto_reboot_ios27_after_restore_waits_for_all_ios27_devices_before_simultaneous_reboot_and_retries_lockdownd(self):
+        """Nhiều máy iOS 27 lên đèn lệch nhịp phải chờ đủ cả nhóm mới reboot đồng loạt + tự retry lỗi lockdownd -5."""
+        messages = []
+        steps_seen = {"u27_fast": [], "u27_slow": [], "u27_busy": []}
+        app = types.SimpleNamespace(
+            lock=threading.Lock(),
+            operations=BB_RB.OperationRegistry(),
+            active_restores=set(),
+            active_backups=set(),
+            active_activates=set(),
+            auto_activate_queue=[],
+            reboot_tracker=RebootTracker(),
+            _reboot_hidden_cards=set(),
+            var_auto_reboot_ios27=_Value(True),
+            rows={
+                "u27_fast": types.SimpleNamespace(
+                    info={"ios": "27.2", "trusted": True},
+                    push_step=lambda msg, *_a, **_kw: steps_seen["u27_fast"].append(msg),
+                    set_pct=lambda *_a, **_kw: None,
+                ),
+                "u27_slow": types.SimpleNamespace(
+                    info={"ios": "27.3", "trusted": True},
+                    push_step=lambda msg, *_a, **_kw: steps_seen["u27_slow"].append(msg),
+                    set_pct=lambda *_a, **_kw: None,
+                ),
+                "u27_busy": types.SimpleNamespace(
+                    info={"ios": "27.2.1", "trusted": True},
+                    push_step=lambda msg, *_a, **_kw: steps_seen["u27_busy"].append(msg),
+                    set_pct=lambda *_a, **_kw: None,
+                ),
+            },
+            _require_license=lambda: True,
+            log=lambda *args, **kwargs: messages.append((args, kwargs)),
+        )
+        app.operations.begin("u27_busy", "activate")
+        app.reboot_tracker.mark("u27_fast", timeout=135.0)
+        app.reboot_tracker.mark("u27_slow", timeout=135.0)
+        app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
+        app._launch_power_worker = types.MethodType(BB_RB.App._launch_power_worker, app)
+        app._reboot_worker = types.MethodType(BB_RB.App._reboot_worker, app)
+
+        poll_calls = [0]
+        captures_at_poll = {}
+
+        with patch.object(BB_RB, "POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL", 0.25), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_REBOOT_MAX_CHECKS", 6
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS", 35.0
+        ), patch.object(
+            BB_RB.time, "sleep"
+        ) as sleep_mock, patch.object(
+            BB_RB, "which_tool", return_value="idevicediagnostics.exe"
+        ), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ), patch.object(
+            BB_RB,
+            "run_capture",
+            side_effect=[
+                (0, "Restarting device."),  # u27_fast thành công ngay
+                (1, "ERROR: Could not connect to lockdownd, error code -5"),  # u27_slow bị lockdownd bận thoáng qua
+                (0, "Restarting device."),  # u27_slow retry lần 2 thành công
+            ],
+        ) as cap:
+            def fake_connected(timeout=8):
+                poll_calls[0] += 1
+                if poll_calls[0] == 1:
+                    app.reboot_tracker.clear("u27_fast")
+                elif poll_calls[0] == 3:
+                    app.reboot_tracker.clear("u27_slow")
+                captures_at_poll[poll_calls[0]] = cap.call_count
+                return ["u27_fast", "u27_slow", "u27_busy"]
+
+            with patch.object(BB_RB, "get_connected_udids", side_effect=fake_connected):
+                BB_RB.App._run_post_restore_ios27_reboot_batch(app, ["u27_fast", "u27_slow", "u27_busy"])
+
+        # Ở poll #1 (u27_fast đã sáng đèn) và poll #2, CHƯA một lệnh reboot nào được gửi vì còn đợi u27_slow
+        self.assertEqual(3, poll_calls[0])
+        self.assertEqual(0, captures_at_poll[1])
+        self.assertEqual(0, captures_at_poll[2])
+        self.assertEqual(0, captures_at_poll[3])
+        self.assertTrue(any("Chờ đủ iOS 27" in s for s in steps_seen["u27_fast"]))
+        # Khi u27_slow sáng đèn ở poll #3 -> cả 2 cùng được gửi lệnh restart (u27_slow tự retry lockdownd -5)
+        self.assertEqual(
+            [
+                ["idevicediagnostics.exe", "-u", "u27_fast", "restart"],
+                ["idevicediagnostics.exe", "-u", "u27_slow", "restart"],
+                ["idevicediagnostics.exe", "-u", "u27_slow", "restart"],
+            ],
+            [c.args[0] for c in cap.call_args_list],
+        )
+        # Có 2 lần sleep poll (0.25s) và 1 lần sleep retry lockdownd (2s)
+        self.assertEqual([0.25, 0.25, 2], [c.args[0] for c in sleep_mock.call_args_list])
+        self.assertTrue(app.reboot_tracker.is_waiting("u27_fast"))
+        self.assertTrue(app.reboot_tracker.is_waiting("u27_slow"))
+        self.assertFalse(app.reboot_tracker.is_waiting("u27_busy"))
+
+        # Nếu 1 máy bị rút cáp không bao giờ lên lại, hết grace timeout thì nhóm máy đã sáng đèn vẫn reboot đồng loạt
+        app.reboot_tracker.clear("u27_fast")
+        with patch.object(BB_RB, "POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL", 0), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_REBOOT_MAX_CHECKS", 5
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS", 0.0
+        ), patch.object(
+            BB_RB.time, "sleep"
+        ), patch.object(
+            BB_RB, "get_connected_udids", return_value=["u27_fast"]
+        ), patch.object(
+            BB_RB, "which_tool", return_value="idevicediagnostics.exe"
+        ), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ), patch.object(
+            BB_RB, "run_capture", return_value=(0, "Restarting device.")
+        ) as cap_straggler:
+            BB_RB.App._run_post_restore_ios27_reboot_batch(app, ["u27_fast", "u27_unplugged"])
+
+        self.assertEqual(
+            [["idevicediagnostics.exe", "-u", "u27_fast", "restart"]],
+            [c.args[0] for c in cap_straggler.call_args_list],
+        )
 
 
 if __name__ == "__main__":
