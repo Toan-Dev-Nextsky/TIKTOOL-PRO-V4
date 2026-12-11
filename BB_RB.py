@@ -90,6 +90,43 @@ def _ios_version_color(ios_str):
         pass
     return COLOR_TEXT_WHITE
 
+
+STORAGE_WARN_USED_GB = 38.0
+STORAGE_WARN_FREE_GB = 15.0
+
+
+def _is_heavy_storage(storage):
+    """True nếu dung lượng thực trên thiết bị vượt ngưỡng cảnh báo đỏ."""
+    if not isinstance(storage, dict):
+        return False
+    try:
+        total_gb = float(storage.get("total_gb", 0) or 0)
+        used_gb = float(storage.get("used_gb", 0) or 0)
+        free_gb = float(storage.get("free_gb", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if total_gb <= 0:
+        return False
+    return used_gb >= STORAGE_WARN_USED_GB or (free_gb > 0 and free_gb < STORAGE_WARN_FREE_GB)
+
+
+def _format_storage_badge(storage):
+    """Trả về (text, fg, bg, border) cho nhãn dung lượng trên thẻ thiết bị."""
+    if not isinstance(storage, dict):
+        return "", COLOR_TEXT_MUTED, COLOR_CARD_BG, COLOR_CARD_BG
+    try:
+        total_gb = int(round(float(storage.get("total_gb", 0) or 0)))
+        used_gb = float(storage.get("used_gb", 0) or 0)
+    except (TypeError, ValueError):
+        return "", COLOR_TEXT_MUTED, COLOR_CARD_BG, COLOR_CARD_BG
+    if total_gb <= 0:
+        return "", COLOR_TEXT_MUTED, COLOR_CARD_BG, COLOR_CARD_BG
+    used_int = max(0, min(total_gb, int(round(used_gb))))
+    text = f"{used_int}/{total_gb}GB"
+    if _is_heavy_storage(storage):
+        return text, "#FCA5A5", "#450A0A", "#EF4444"
+    return text, "#94A3B8", COLOR_SUB_BG, COLOR_BORDER_LIGHT
+
 # ================== HỆ THỐNG ICON SEGOE MDL2 ASSETS (CHÍNH THỨC CỦA WINDOWS) ==================
 FONT_MDL2 = "Segoe MDL2 Assets"
 
@@ -548,6 +585,39 @@ def ideviceinfo_k(u, k):
         time.sleep(0.1)
     return ""
 
+
+def get_device_storage_usage(u):
+    """Đọc dung lượng thực đang dùng trên iPhone qua com.apple.disk_usage (~0.14s/máy)."""
+    exe = which_tool("ideviceinfo")
+    if not exe:
+        return None
+    rc, out = run_capture([exe, "-u", u, "-q", "com.apple.disk_usage"], timeout=2.0)
+    if rc != 0 or not out:
+        return None
+    vals = {}
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        v = v.strip()
+        if v.isdigit():
+            vals[k.strip()] = int(v)
+    total_disk = vals.get("TotalDiskCapacity", 0)
+    total_data = vals.get("TotalDataCapacity", 0)
+    avail = vals.get("AmountDataAvailable")
+    if avail is None:
+        avail = vals.get("TotalDataAvailable")
+    if total_disk <= 0 or total_data <= 0 or avail is None:
+        return None
+    total_gb = int(round(total_disk / 1_000_000_000))
+    used_gb = max(0.0, (total_data - avail) / 1_000_000_000)
+    free_gb = max(0.0, avail / 1_000_000_000)
+    return {
+        "used_gb": round(used_gb, 1),
+        "total_gb": total_gb,
+        "free_gb": round(free_gb, 1),
+    }
+
 def pair_validate(udid, log_fn):
     code, _ = run_stream(["idevicepair", "-u", udid, "validate"], on_line=lambda s, **_: log_fn(s))
     if code != 0:
@@ -995,6 +1065,20 @@ class DeviceCard(tk.Frame):
                                  padx=4, pady=0)
         self.lbl_slot.pack(side="right")
 
+        st_txt, st_fg, st_bg, st_border = _format_storage_badge(info.get("storage") if is_trusted else None)
+        self.lbl_storage = tk.Label(
+            top_row,
+            text=st_txt,
+            font=("Consolas", 8, "bold"),
+            fg=st_fg,
+            bg=st_bg,
+            highlightbackground=st_border,
+            highlightthickness=1 if st_txt else 0,
+            padx=3 if st_txt else 0,
+            pady=0,
+        )
+        self.lbl_storage.pack(side="right", padx=(0, 3))
+
         # Dòng 2: Model & ECID tinh gọn 1 dòng duy nhất màu Tech Cyan
         ecid_str = info.get('ecid', '—') or '—'
         model_str = info.get('model', 'N/A') or 'N/A'
@@ -1125,6 +1209,18 @@ class DeviceCard(tk.Frame):
         if self.app_ref:
             self.app_ref._launch_devmode(self.udid)
 
+    def update_storage_status(self, storage):
+        if hasattr(self, "lbl_storage") and self.lbl_storage.winfo_exists():
+            st_txt, st_fg, st_bg, st_border = _format_storage_badge(storage)
+            self.lbl_storage.config(
+                text=st_txt,
+                fg=st_fg,
+                bg=st_bg,
+                highlightbackground=st_border,
+                highlightthickness=1 if st_txt else 0,
+                padx=3 if st_txt else 0,
+            )
+
     def update_trust_status(self, is_trusted, info):
         self.info = info
         if not is_trusted:
@@ -1155,6 +1251,7 @@ class DeviceCard(tk.Frame):
         self.lbl_top.config(text=title_txt, fg=title_color)
         if hasattr(self, "lbl_ios") and self.lbl_ios.winfo_exists():
             self.lbl_ios.config(text=ios_txt, fg=ios_color)
+        self.update_storage_status(info.get("storage") if is_trusted else None)
         self.lbl_step.config(text=step_txt, fg=step_fg, bg=COLOR_CARD_BG)
 
     def set_pct(self, p):
@@ -2203,9 +2300,31 @@ class App(tk.Tk):
         )
         self.lbl_log_dev_info.pack(side="left", padx=(5, 0))
 
-        # Cột phải thanh tiêu đề log: Checkbox Tự Reboot iOS 27 + Nút Reboot nhanh thủ công
+        # Cột phải thanh tiêu đề log: Dọn máy đỏ + Checkbox Tự Reboot iOS 27 + Nút Reboot nhanh thủ công
         frame_ios27_ctrl = tk.Frame(frame_log_head, bg=COLOR_PANEL_BG)
         frame_ios27_ctrl.grid(row=0, column=2, sticky="e", padx=8, pady=1)
+
+        self._clean_heavy_state = (False, 0)
+        self.btn_clean_heavy = tk.Button(
+            frame_ios27_ctrl,
+            text="Dọn máy đỏ (0)",
+            font=("Segoe UI", 8, "bold"),
+            fg=COLOR_TEXT_DIM,
+            disabledforeground=COLOR_TEXT_DIM,
+            bg=COLOR_SUB_BG,
+            activebackground="#7F1D1D",
+            activeforeground=COLOR_TEXT_WHITE,
+            relief="flat",
+            bd=0,
+            cursor="arrow",
+            highlightbackground=COLOR_BORDER_LIGHT,
+            highlightthickness=1,
+            padx=8,
+            pady=1,
+            state="disabled",
+            command=self.batch_clean_heavy_devices,
+        )
+        self.btn_clean_heavy.pack(side="left", padx=(0, 6))
 
         self.chk_auto_reboot_ios27 = tk.Checkbutton(
             frame_ios27_ctrl,
@@ -3022,6 +3141,224 @@ class App(tk.Tk):
             if parse_ios_ver(str(info.get("ios", "") or ""))[0] >= 27:
                 ready.append(udid)
         return ready
+
+    def _idle_heavy_udids_unlocked(self, now=None):
+        """Trả về danh sách UDID đang báo dung lượng đỏ (nặng) và hoàn toàn nhàn rỗi."""
+        ready = []
+        for udid, card in getattr(self, "rows", {}).items():
+            if App._device_busy_reason_unlocked(self, udid, now=now) is not None:
+                continue
+            info = getattr(card, "info", {}) or {}
+            if _is_heavy_storage(info.get("storage")):
+                ready.append(udid)
+        return ready
+
+    def _update_clean_heavy_button(self, count):
+        btn = getattr(self, "btn_clean_heavy", None)
+        if btn is None:
+            return
+        if hasattr(self, "_is_ui_thread") and not self._is_ui_thread():
+            if hasattr(self, "_post_ui"):
+                self._post_ui(self._update_clean_heavy_button, count)
+            return
+        count = max(0, int(count))
+        enabled = count > 0
+        state_key = (enabled, count)
+        if getattr(self, "_clean_heavy_state", None) == state_key:
+            return
+        self._clean_heavy_state = state_key
+        try:
+            if not btn.winfo_exists():
+                return
+            if enabled:
+                btn.config(
+                    text=f"Dọn máy đỏ ({count})",
+                    state="normal",
+                    fg="#FCA5A5",
+                    bg="#450A0A",
+                    highlightbackground="#EF4444",
+                    cursor="hand2",
+                )
+            else:
+                btn.config(
+                    text="Dọn máy đỏ (0)",
+                    state="disabled",
+                    fg=COLOR_TEXT_DIM,
+                    bg=COLOR_SUB_BG,
+                    highlightbackground=COLOR_BORDER_LIGHT,
+                    cursor="arrow",
+                )
+        except Exception:
+            pass
+
+    def batch_clean_heavy_devices(self):
+        """Gỡ TikTok/TikTok Lite/Pro + xóa Crash Log cho riêng các máy đang báo dung lượng đỏ (chỉ khi nhàn rỗi)."""
+        if not self._require_license():
+            return False
+        if not which_tool("ideviceinstaller") and not which_tool("idevicecrashreport"):
+            messagebox.showerror("Dọn máy đỏ", "Thiếu cả ideviceinstaller.exe và idevicecrashreport.exe.")
+            return False
+
+        with self.lock:
+            targets = App._idle_heavy_udids_unlocked(self)
+        if not targets:
+            messagebox.showinfo("Dọn máy đỏ", "Không có máy báo dung lượng đỏ nào đang nhàn rỗi.")
+            return False
+
+        confirmed = messagebox.askyesno(
+            "Xác nhận Dọn nhanh máy đỏ",
+            f"Sẽ dọn nhanh {len(targets)} máy đang báo đỏ dung lượng:\n"
+            "• Gỡ app TikTok / TikTok Lite / TikTok Pro (xóa cục cache nặng)\n"
+            "• Xóa toàn bộ Crash Log\n"
+            "• Tự đo lại dung lượng mới ngay sau khi dọn\n\n"
+            "Không ảnh hưởng tới các máy bình thường. Tiếp tục?",
+        )
+        if not confirmed:
+            return False
+
+        started = 0
+        for udid in targets:
+            if not self._begin_operation(udid, "clean_heavy"):
+                continue
+            started += 1
+            threading.Thread(
+                target=self._clean_heavy_worker,
+                args=(udid, True),
+                daemon=True,
+            ).start()
+
+        if started == 0:
+            self.log("SYSTEM", "Tất cả các máy đỏ đều đang bận thao tác khác.", is_warn=True)
+            return False
+        self.log("SYSTEM", f"Bắt đầu Dọn nhanh (gỡ TikTok + xóa Crash Log) cho {started} máy báo đỏ...")
+        App._update_clean_heavy_button(self, 0)
+        return True
+
+    def _clean_heavy_worker(self, udid, operation_reserved=False):
+        """Worker dọn nhanh 1 máy báo đỏ: gỡ TikTok/Lite/Pro + xóa Crash Log + đo lại dung lượng."""
+        row = self.rows.get(udid)
+        tmp_dir = None
+        if not CRASHLOG_SEMAPHORE.acquire(timeout=1):
+            if row:
+                row.push_step("Chờ slot dọn máy...")
+            CRASHLOG_SEMAPHORE.acquire()
+        try:
+            if not pair_validate(udid, log_fn=lambda s, **_: self.log(udid, s)):
+                if row:
+                    row.push_step("Lỗi Pair")
+                self.log(udid, "Cần xác nhận 'Tin Cậy' trên màn hình iPhone!", is_err=True)
+                return False
+
+            old_storage = (getattr(row, "info", {}) or {}).get("storage") if row else None
+            old_used = old_storage.get("used_gb") if isinstance(old_storage, dict) else None
+
+            if row:
+                row.set_pct(15)
+                row.push_step("Đang kiểm tra app TikTok...")
+
+            # 1. Gỡ các bản TikTok đang cài (đọc danh sách trước để tránh chạy uninstall thừa)
+            inst_exe = which_tool("ideviceinstaller")
+            removed_apps = []
+            if inst_exe:
+                all_tiktok_bids = [
+                    ("TikTok", BIDS_TIKTOK),
+                    ("TikTok Lite", BIDS_TIKTOK_LITE),
+                    ("TikTok Pro", BIDS_TIKTOK_PRO),
+                ]
+                rc_list, out_list = run_capture([inst_exe, "-u", udid, "list"], timeout=10)
+                if rc_list == 0:
+                    installed_bids = {
+                        ln.split(",", 1)[0].split(" - ", 1)[0].strip().lower()
+                        for ln in (out_list or "").splitlines()
+                        if ln.strip()
+                    }
+                else:
+                    installed_bids = None
+                for label_name, bids in all_tiktok_bids:
+                    target_bids = (
+                        [b for b in bids if b.lower() in installed_bids]
+                        if installed_bids is not None
+                        else list(bids)
+                    )
+                    if not target_bids:
+                        continue
+                    if row:
+                        row.set_pct(35)
+                    if uninstall_app_any(udid, target_bids, label_name, row, lambda s, is_err=False: self.log(udid, s, is_err=is_err)):
+                        removed_apps.append(label_name)
+
+            # 2. Xóa toàn bộ Crash Log
+            crash_exe = which_tool("idevicecrashreport")
+            if crash_exe:
+                if row:
+                    row.set_pct(65)
+                    row.push_step("Đang xóa Crash Log...")
+                tmp_dir = tempfile.mkdtemp(prefix="tiktool_clean_heavy_")
+                rc_cr, out_cr = run_capture([crash_exe, "-u", udid, "--remove-all", tmp_dir], timeout=90)
+                out_cr = (out_cr or "").strip()
+                if rc_cr == 0 or "no crash reports found" in out_cr.lower():
+                    self.log(udid, "✓ Đã xóa Crash Log.", is_ok=True)
+                elif out_cr:
+                    self.log(udid, f"Xóa Crash Log cảnh báo (exit {rc_cr}): {out_cr}", is_warn=True)
+
+            # 3. Đo lại dung lượng thực sau khi dọn & cập nhật badge trên thẻ
+            if row:
+                row.set_pct(85)
+                row.push_step("Đang đo lại dung lượng...")
+            time.sleep(1.0)
+            new_storage = get_device_storage_usage(udid)
+            if row is not None and new_storage is not None:
+                if isinstance(getattr(row, "info", None), dict):
+                    row.info["storage"] = new_storage
+                if hasattr(row, "update_storage_status"):
+                    if hasattr(self, "_post_ui"):
+                        self._post_ui(row.update_storage_status, new_storage)
+                    else:
+                        row.update_storage_status(new_storage)
+
+            removed_desc = ", ".join(removed_apps) if removed_apps else "không có app TikTok"
+            if new_storage is not None:
+                new_used = new_storage.get("used_gb", 0)
+                new_total = new_storage.get("total_gb", 0)
+                diff_txt = f"{old_used:.1f}GB ➔ {new_used:.1f}/{new_total}GB" if old_used is not None else f"{new_used:.1f}/{new_total}GB"
+                if _is_heavy_storage(new_storage):
+                    self.log(
+                        udid,
+                        f"⚠️ Dọn xong ({removed_desc}) | Dung lượng: {diff_txt} — vẫn còn rác hệ thống, nên chạy Erase D.2 cho máy này.",
+                        is_warn=True,
+                    )
+                    if row:
+                        row.set_pct(100)
+                        row.push_step("Đã dọn • Vẫn nặng (nên Erase)")
+                else:
+                    self.log(udid, f"✓ Dọn máy đỏ thành công ({removed_desc}) | Dung lượng: {diff_txt}", is_ok=True)
+                    if row:
+                        row.set_pct(100)
+                        row.push_step("Đã dọn sạch ✔")
+            else:
+                self.log(udid, f"✓ Đã chạy dọn nhanh ({removed_desc}).", is_ok=True)
+                if row:
+                    row.set_pct(100)
+                    row.push_step("Đã dọn xong ✔")
+            return True
+        except Exception as exc:
+            self.log(udid, f"Ngoại lệ khi dọn máy đỏ: {exc}", is_err=True)
+            if row:
+                row.push_step("Lỗi dọn máy")
+            return False
+        finally:
+            if tmp_dir and os.path.isdir(tmp_dir):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            CRASHLOG_SEMAPHORE.release()
+            if operation_reserved:
+                self.operations.end(udid, "clean_heavy")
+            lock = getattr(self, "lock", None)
+            if lock is not None:
+                with lock:
+                    rem_heavy = len(App._idle_heavy_udids_unlocked(self))
+            else:
+                rem_heavy = len(App._idle_heavy_udids_unlocked(self))
+            App._update_clean_heavy_button(self, rem_heavy)
 
     def _update_reboot_ios27_button(self, count):
         btn = getattr(self, "btn_reboot_ios27", None)
@@ -5348,6 +5685,7 @@ class App(tk.Tk):
                 "imei": "—",
                 "sn": "—",
                 "ecid": "—",
+                "storage": None,
                 "trusted": False
             }
 
@@ -5361,6 +5699,7 @@ class App(tk.Tk):
             "imei": ideviceinfo_k(u, "InternationalMobileEquipmentIdentity") or ideviceinfo_k(u, "IMEI") or "",
             "sn": ideviceinfo_k(u, "SerialNumber") or "",
             "ecid": ideviceinfo_k(u, "UniqueChipID") or "",
+            "storage": get_device_storage_usage(u),
             "trusted": True
         }
 
@@ -5608,13 +5947,17 @@ class App(tk.Tk):
                 self._update_all_cards_ipa_status()
 
             idle_ios27_cnt = 0
+            idle_heavy_cnt = 0
             for u, card in self.rows.items():
                 is_idle = App._device_busy_reason_unlocked(self, u, now=now_ts) is None
                 if is_idle:
                     card_info = getattr(card, "info", {}) or {}
                     if parse_ios_ver(str(card_info.get("ios", "") or ""))[0] >= 27:
                         idle_ios27_cnt += 1
+                    if _is_heavy_storage(card_info.get("storage")):
+                        idle_heavy_cnt += 1
             App._update_reboot_ios27_button(self, idle_ios27_cnt)
+            App._update_clean_heavy_button(self, idle_heavy_cnt)
 
             dev_cnt = len(self.rows)
             # Thẻ của máy đang reboot vẫn được giữ lại, nhưng bộ đếm phải phản ánh
@@ -6683,7 +7026,7 @@ class App(tk.Tk):
         n_ipa = sum(kind == "install_ipa" for kind in operations.values())
         n_dev = sum(kind == "devmode" for kind in operations.values())
         n_other = sum(
-            kind in ("block_update", "unblock_update", "clear_crashlog", "reboot", "shutdown")
+            kind in ("block_update", "unblock_update", "clear_crashlog", "clean_heavy", "reboot", "shutdown")
             for kind in operations.values()
         )
 

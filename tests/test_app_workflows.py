@@ -3123,6 +3123,159 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             [c.args[0] for c in cap_straggler.call_args_list],
         )
 
+    def test_device_storage_usage_parsing_and_card_warning_badge(self):
+        """Đọc dung lượng thực từ com.apple.disk_usage và tô cảnh báo đỏ trên DeviceCard khi nặng (>=38GB hoặc trống <15GB)."""
+        sample_fast = (
+            "AmountDataAvailable: 20100000000\n"
+            "TotalDataAvailable: 35000000000\n"
+            "TotalDataCapacity: 56100000000\n"
+            "TotalDiskCapacity: 64000000000\n"
+        )
+        sample_heavy = (
+            "AmountDataAvailable: 14100000000\n"
+            "TotalDataAvailable: 43726135296\n"
+            "TotalDataCapacity: 56100000000\n"
+            "TotalDiskCapacity: 64000000000\n"
+        )
+        with patch.object(BB_RB, "which_tool", return_value="ideviceinfo.exe"), patch.object(
+            BB_RB,
+            "run_capture",
+            side_effect=[(0, sample_fast), (0, sample_heavy), (1, "ERROR")],
+        ):
+            st_fast = BB_RB.get_device_storage_usage("u_fast")
+            st_heavy = BB_RB.get_device_storage_usage("u_heavy")
+            st_err = BB_RB.get_device_storage_usage("u_err")
+
+        self.assertEqual({"used_gb": 36.0, "total_gb": 64, "free_gb": 20.1}, st_fast)
+        self.assertEqual({"used_gb": 42.0, "total_gb": 64, "free_gb": 14.1}, st_heavy)
+        self.assertIsNone(st_err)
+
+        txt_f, fg_f, bg_f, _ = BB_RB._format_storage_badge(st_fast)
+        txt_h, fg_h, bg_h, _ = BB_RB._format_storage_badge(st_heavy)
+        self.assertEqual("36/64GB", txt_f)
+        self.assertEqual("#94A3B8", fg_f)
+        self.assertEqual("42/64GB", txt_h)
+        self.assertEqual("#FCA5A5", fg_h)
+        self.assertEqual("#450A0A", bg_h)
+
+        root = BB_RB.tk.Tk()
+        root.withdraw()
+        try:
+            card_untrusted = BB_RB.DeviceCard(
+                root,
+                "00008101-001140442669003A",
+                {"name": "iPhone (Not Trust)", "model": "N/A", "ios": "?", "ecid": "—", "trusted": False, "storage": None},
+            )
+            self.assertEqual("", str(card_untrusted.lbl_storage.cget("text")))
+
+            card_untrusted.update_trust_status(
+                True,
+                {"name": "iPhone", "model": "iPhone13,1", "ios": "26.6.1", "ecid": "123", "trusted": True, "storage": st_heavy},
+            )
+            self.assertEqual("42/64GB", str(card_untrusted.lbl_storage.cget("text")))
+            self.assertEqual("#FCA5A5", str(card_untrusted.lbl_storage.cget("fg")))
+
+            card_fast = BB_RB.DeviceCard(
+                root,
+                "00008101-001038C03AC0001E",
+                {"name": "iPhone", "model": "iPhone13,1", "ios": "26.6.1", "ecid": "456", "trusted": True, "storage": st_fast},
+            )
+            self.assertEqual("36/64GB", str(card_fast.lbl_storage.cget("text")))
+            self.assertEqual("#94A3B8", str(card_fast.lbl_storage.cget("fg")))
+        finally:
+            root.destroy()
+
+    def test_batch_clean_heavy_devices_cleans_only_idle_red_and_refreshes_storage(self):
+        """Nút Dọn máy đỏ chỉ dọn máy báo đỏ đang rảnh, gỡ đúng TikTok đã cài + xóa crashlog + cập nhật lại badge dung lượng."""
+        root = BB_RB.tk.Tk()
+        root.withdraw()
+        try:
+            btn = BB_RB.tk.Button(root, text="Dọn máy đỏ (0)", state="disabled")
+            heavy_st = {"used_gb": 40.0, "total_gb": 64, "free_gb": 16.0}
+            clean_st = {"used_gb": 24.8, "total_gb": 64, "free_gb": 31.2}
+            normal_st = {"used_gb": 23.5, "total_gb": 64, "free_gb": 32.5}
+
+            card_heavy = BB_RB.DeviceCard(
+                root, "u_heavy_idle",
+                {"name": "iPhone", "model": "iPhone13,1", "ios": "27.2.1", "ecid": "1", "trusted": True, "storage": dict(heavy_st)},
+            )
+            card_busy = BB_RB.DeviceCard(
+                root, "u_heavy_busy",
+                {"name": "iPhone", "model": "iPhone13,1", "ios": "27.2", "ecid": "2", "trusted": True, "storage": dict(heavy_st)},
+            )
+            card_normal = BB_RB.DeviceCard(
+                root, "u_normal",
+                {"name": "iPhone", "model": "iPhone13,1", "ios": "26.6.1", "ecid": "3", "trusted": True, "storage": dict(normal_st)},
+            )
+
+            messages = []
+            app = types.SimpleNamespace(
+                lock=threading.Lock(),
+                operations=BB_RB.OperationRegistry(),
+                active_restores={"u_heavy_busy"},
+                active_backups=set(),
+                active_activates=set(),
+                auto_activate_queue=[],
+                reboot_tracker=RebootTracker(),
+                _reboot_hidden_cards=set(),
+                btn_clean_heavy=btn,
+                _clean_heavy_state=(False, 0),
+                rows={"u_heavy_idle": card_heavy, "u_heavy_busy": card_busy, "u_normal": card_normal},
+                _require_license=lambda: True,
+                log=lambda *args, **kwargs: messages.append((args, kwargs)),
+            )
+            app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
+            app._clean_heavy_worker = types.MethodType(BB_RB.App._clean_heavy_worker, app)
+            app.batch_clean_heavy_devices = types.MethodType(BB_RB.App.batch_clean_heavy_devices, app)
+
+            BB_RB.App._update_clean_heavy_button(app, 1)
+            self.assertEqual("normal", str(btn.cget("state")))
+            self.assertEqual("Dọn máy đỏ (1)", str(btn.cget("text")))
+
+            stream_cmds = []
+
+            def fake_stream(cmd, on_line=None, **_kw):
+                stream_cmds.append(cmd)
+                return 0, []
+
+            def fake_capture(cmd, timeout=10):
+                if "list" in cmd:
+                    return 0, "CFBundleIdentifier\ncom.ss.iphone.ugc.tiktok.lite - TikTok Lite"
+                if "--remove-all" in cmd:
+                    return 0, "No crash reports found."
+                return 0, ""
+
+            with patch.object(BB_RB, "which_tool", side_effect=lambda name: f"{name}.exe"), patch.object(
+                BB_RB.messagebox, "askyesno", return_value=True
+            ), patch.object(
+                BB_RB, "pair_validate", return_value=True
+            ), patch.object(
+                BB_RB, "run_capture", side_effect=fake_capture
+            ) as cap, patch.object(
+                BB_RB, "run_stream", side_effect=fake_stream
+            ), patch.object(
+                BB_RB, "get_device_storage_usage", return_value=clean_st
+            ), patch.object(
+                BB_RB.time, "sleep"
+            ), patch.object(
+                BB_RB.threading, "Thread", _ImmediateThread
+            ):
+                ok = app.batch_clean_heavy_devices()
+
+            self.assertTrue(ok)
+            self.assertEqual(
+                [["ideviceinstaller", "-u", "u_heavy_idle", "uninstall", "com.ss.iphone.ugc.tiktok.lite"]],
+                stream_cmds,
+            )
+            self.assertTrue(any("--remove-all" in c.args[0] and "u_heavy_idle" in c.args[0] for c in cap.call_args_list))
+            self.assertEqual("25/64GB", str(card_heavy.lbl_storage.cget("text")))
+            self.assertEqual("#94A3B8", str(card_heavy.lbl_storage.cget("fg")))
+            self.assertEqual("disabled", str(btn.cget("state")))
+            self.assertEqual("Dọn máy đỏ (0)", str(btn.cget("text")))
+            self.assertEqual({}, app.operations.snapshot())
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
