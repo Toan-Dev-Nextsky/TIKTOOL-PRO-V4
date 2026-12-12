@@ -2,6 +2,19 @@
 
 Tất cả những thay đổi và nâng cấp quan trọng của dự án được ghi nhận đầy đủ tại đây.
 
+## [Restore xong máy nào reboot ngay & Tối ưu ổn định USB (v6-beta)] - 2026-12-12
+
+- **Khởi động lại ngay từng máy sau Restore**: `_execute_confirmed_restore` truyền `restore_batch=None` vào `_restore_worker` để `idevicebackup2` chạy không kèm `--no-reboot`. Máy nào nạp xong trước tự reboot ngay và nhả `SEMAPHORE` trước khi chuyển thư mục backup; không còn bắt buộc có `idevicediagnostics.exe` khi bấm Restore (vẫn giữ `RestoreBatchGate` tùy chọn cho caller/test cũ).
+- **Chống race xóa thẻ & tính tổng lỗi chính xác**: `_restore_worker` khóa `reboot_tracker.mark(..., timeout=135.0)` ngay khoảnh khắc `on_line` nhận `"Restore Successful."` trước khi `idevicebackup2` thoát, tự `clear` nếu worker thất bại trước khi hoàn tất, và lưu `_restore_batch_total` để đối chiếu số máy chuyển kho thành công.
+- **Ổn định bus USB khi reboot lệch nhịp**: `_poll_once` giữ nguyên cache `info_cache` cho máy đang trong `reboot_tracker` ngay cả khi thoáng trả `Not Trust`, và tạm dừng gọi lại `_build_info` với máy `iOS ?` trong khi còn tác vụ `restore`/`backup` đang chạy.
+- **Đồng bộ `Tự Reboot iOS 27` sau Restore lệch nhịp**: Bổ sung `POST_RESTORE_IOS27_REBOOTING_GRACE_SECONDS = 75.0` trong `_run_post_restore_ios27_reboot_batch` để chờ máy iOS 27 chậm nhất nếu vẫn đang nằm trong `reboot_tracker` lần 1 trước khi khởi động lại đồng loạt lần 2 (máy rút cáp hẳn vẫn cắt sau `35s`).
+- **Kiểm thử & thực tế phần cứng**: Bổ sung unit test trong [tests/test_restore_batch.py](file:///c:/TIKTOOL%20PRO%20V4/tests/test_restore_batch.py) và [tests/test_app_workflows.py](file:///c:/TIKTOOL%20PRO%20V4/tests/test_app_workflows.py); `py_compile` sạch, **185/185 unit tests PASS** (`settings.json` giữ nguyên SHA-256). Thực tế 3 mẻ trên máy thật (`tiktool-20261212-090842.log`, `tiktool-20261212-091829.log`): **40/40 thành công (`0` lỗi `-256`)**, máy đầu sáng đèn sau **`73–76s`** (so với `134–165s` ở chế độ hoãn reboot).
+
+## [Hiển thị dung lượng thiết bị & Nút Dọn máy đỏ] - 2026-12-11
+
+- Thêm `get_device_storage_usage` (`ideviceinfo -q com.apple.disk_usage`, ~`0.14s`/máy trong `_build_info`) và nhãn `DeviceCard.lbl_storage` (`XX/YYGB`), tự tô cảnh báo đỏ khi máy dùng `>= 36 GB` hoặc còn trống `< 15 GB` (`STORAGE_WARN_USED_GB = 36.0`, `STORAGE_WARN_FREE_GB = 15.0`).
+- Thêm nút `Dọn máy đỏ (N)` (`btn_clean_heavy`, `batch_clean_heavy_devices`, `_clean_heavy_worker`) chỉ dọn máy báo đỏ đang rảnh: gỡ đúng các bản TikTok đang cài, xóa sạch Crash Log và đo lại dung lượng mới.
+
 ## [Nút Reboot nhanh iOS 27 & Tự Reboot iOS 27 đồng loạt sau Restore] - 2026-12-11
 
 - **Gỡ nút Reboot riêng trên từng thẻ thiết bị**: Bỏ `DeviceCard.btn_reboot`, `set_reboot_enabled`, `_trigger_single_reboot`, `reboot_single_device`, và giữ lại phần bảo vệ trạng thái bận `_device_busy_reason_unlocked` cho thao tác reboot hàng loạt.

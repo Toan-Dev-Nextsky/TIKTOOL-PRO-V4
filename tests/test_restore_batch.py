@@ -197,7 +197,13 @@ class RestoreBatchTests(unittest.TestCase):
         app._begin_operation = app.operations.begin
         app._hide_confirm_frame = Mock()
         snapshots = []
-        app._restore_worker = lambda *args: snapshots.append(set(app.active_restores))
+        passed_batches = []
+
+        def fake_worker(*args):
+            snapshots.append(set(app.active_restores))
+            passed_batches.append(args[8])
+
+        app._restore_worker = fake_worker
 
         class ImmediateThread:
             def __init__(self, target, args, daemon):
@@ -205,9 +211,90 @@ class RestoreBatchTests(unittest.TestCase):
             def start(self):
                 self.target(*self.args)
 
-        with patch.object(BB_RB, 'which_tool', return_value='diagnostics'), patch.object(BB_RB.threading, 'Thread', ImmediateThread):
+        with patch.object(BB_RB, 'which_tool', return_value=None), patch.object(BB_RB.threading, 'Thread', ImmediateThread):
             BB_RB.App._execute_confirmed_restore(app)
         self.assertEqual([{'u1', 'u2'}, {'u1', 'u2'}], snapshots)
+        self.assertEqual([None, None], passed_batches)
+        self.assertEqual(2, app._restore_batch_total)
+
+    def test_immediate_reboot_mode_omits_no_reboot_and_marks_tracker_on_restore_successful(self):
+        import types
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp, 'A')
+            dest = Path(temp, 'B')
+            source.mkdir()
+            backups = [make_backup(source, name=f'{i}_iPhone') for i in range(2)]
+            app = self.make_app(['fast', 'slow'])
+            app._should_log_stream_line = types.MethodType(BB_RB.App._should_log_stream_line, app)
+            app._parse_any_percent = types.MethodType(BB_RB.App._parse_any_percent, app)
+            app._restore_batch_moved_count = 0
+            app._restore_batch_total = 2
+            semaphore = threading.BoundedSemaphore(1)
+            release_slow = threading.Event()
+            slow_started = threading.Event()
+            fast_moved = threading.Event()
+            commands = []
+            marked_inside_stream = {}
+
+            def restore(cmd, on_line=None, cancel_check=None):
+                commands.append(cmd)
+                udid = cmd[cmd.index('-u') + 1]
+                if udid == 'fast':
+                    if on_line:
+                        on_line('Restore Successful.')
+                    marked_inside_stream['fast'] = app.reboot_tracker.is_waiting('fast')
+                else:
+                    slow_started.set()
+                    if not release_slow.wait(5):
+                        raise RuntimeError('test timeout')
+                    if on_line:
+                        on_line('Restore Successful.')
+                return 0, ['Restore Successful.']
+
+            orig_move = BB_RB.move_restored_backup
+
+            def tracked_move(src, dst):
+                res = orig_move(src, dst)
+                if Path(src).name == '0_iPhone':
+                    fast_moved.set()
+                return res
+
+            workers = [
+                threading.Thread(
+                    target=BB_RB.App._restore_worker,
+                    args=(app, udid, backup, str(dest), 'A', False, False, None, True, None),
+                    daemon=True,
+                )
+                for udid, backup in zip(['fast', 'slow'], backups)
+            ]
+            with patch.object(BB_RB, 'SEMAPHORE', semaphore), \
+                    patch.object(BB_RB, 'pair_validate', return_value=True), \
+                    patch.object(BB_RB, 'run_stream', side_effect=restore), \
+                    patch.object(BB_RB, 'run_capture') as cap, \
+                    patch.object(BB_RB, 'move_restored_backup', side_effect=tracked_move), \
+                    patch.object(BB_RB.threading, 'Thread'):
+                try:
+                    workers[0].start()
+                    self.assertTrue(fast_moved.wait(2), 'fast device must complete and move without waiting for slow')
+                    self.assertTrue(marked_inside_stream.get('fast'))
+                    self.assertTrue(Path(dest, '0_iPhone').is_dir())
+                    workers[1].start()
+                    self.assertTrue(slow_started.wait(2), 'slow worker must acquire released SEMAPHORE')
+                finally:
+                    release_slow.set()
+                    for worker in workers:
+                        if worker.ident is not None:
+                            worker.join(5)
+
+            self.assertTrue(all(not worker.is_alive() for worker in workers))
+            self.assertEqual(2, len(commands))
+            self.assertTrue(all('--no-reboot' not in cmd for cmd in commands))
+            self.assertEqual(0, cap.call_count)
+            self.assertTrue(Path(dest, '0_iPhone').is_dir())
+            self.assertTrue(Path(dest, '1_iPhone').is_dir())
+            self.assertEqual(2, app._restore_batch_moved_count)
+            self.assertEqual(set(), app.active_restores)
+            self.assertEqual({}, app.operations.snapshot())
 
 
 if __name__ == '__main__':

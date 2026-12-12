@@ -219,6 +219,7 @@ AUTO_ACTIVATE_LOCKDOWN_TIMEOUT = 30
 POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL = 2.0
 POST_RESTORE_IOS27_REBOOT_MAX_CHECKS = 75
 POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS = 35.0
+POST_RESTORE_IOS27_REBOOTING_GRACE_SECONDS = 75.0
 # Sau Restore + Reboot, dịch vụ MCInstall/profiled trên iOS có thể cần ~170-185s mới sẵn sàng.
 # Dùng timeout ngắn (12s) ở các lần thử đầu để bắt nhịp ngay khi iOS mở khóa thay vì treo kịch 30s x 2,
 # vẫn giữ tổng ngân sách chờ ~93s (tương đương 30s x 3) với lần cuối 25s cho USB tải nặng.
@@ -3513,9 +3514,29 @@ class App(tk.Tk):
                 and ready_to_reboot
                 and not busy_batch
                 and first_ready_at is not None
-                and (time.monotonic() - first_ready_at) >= POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS
             ):
-                break
+                if lock is not None:
+                    with lock:
+                        tracker = getattr(self, "reboot_tracker", None)
+                        hidden = getattr(self, "_reboot_hidden_cards", ())
+                        any_pending_rebooting = any(
+                            (tracker is not None and tracker.is_waiting(u)) or u in hidden
+                            for u in pending
+                        )
+                else:
+                    tracker = getattr(self, "reboot_tracker", None)
+                    hidden = getattr(self, "_reboot_hidden_cards", ())
+                    any_pending_rebooting = any(
+                        (tracker is not None and tracker.is_waiting(u)) or u in hidden
+                        for u in pending
+                    )
+                straggler_grace = (
+                    max(POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS, POST_RESTORE_IOS27_REBOOTING_GRACE_SECONDS)
+                    if any_pending_rebooting
+                    else POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS
+                )
+                if (time.monotonic() - first_ready_at) >= straggler_grace:
+                    break
             if newly_ready and pending:
                 rows_map = getattr(self, "rows", {}) or {}
                 wait_msg = f"Chờ đủ iOS 27 ({len(ready_to_reboot)}/{total_targets}) để reboot..."
@@ -5742,6 +5763,7 @@ class App(tk.Tk):
         else:
             trust_results = {}
 
+        has_heavy_transfer = any(op in ("restore", "backup") for op in busy_ops.values())
         info_futures = {}
         for u in udids:
             trusted = trust_results.get(u, False)
@@ -5753,7 +5775,7 @@ class App(tk.Tk):
                 if cached is None and not trusted:
                     info_cache[u] = self._build_info(u, is_trusted=False)
                 continue
-            if is_rebooting and cached is not None and cached.get("trusted") == trusted:
+            if is_rebooting and cached is not None:
                 continue
 
             if cached is None or cached.get("trusted") != trusted:
@@ -5761,6 +5783,7 @@ class App(tk.Tk):
                 ios_retry_ts[u] = now_mono
             elif (
                 trusted
+                and not has_heavy_transfer
                 and parse_ios_ver(cached.get("ios", "")) == (0, 0, 0)
                 and (now_mono - ios_retry_ts.get(u, 0.0) >= POLL_IOS_RETRY_INTERVAL)
             ):
@@ -6012,9 +6035,6 @@ class App(tk.Tk):
         if self.active_restores:
             messagebox.showwarning("RESTORE ĐANG CHẠY", "Chờ đợt Restore hiện tại kết thúc trước khi chạy đợt mới.")
             return
-        if not which_tool("idevicediagnostics"):
-            messagebox.showerror("THIẾU CÔNG CỤ", "Cần idevicediagnostics.exe để khởi động lại máy sau khi cả đợt Restore kết thúc.")
-            return
         # Xác định kho đích theo lựa chọn radio
         active = self.var_active_store.get()
         if active == "A":
@@ -6042,19 +6062,19 @@ class App(tk.Tk):
             if not self._begin_operation(target_udid, "restore"):
                 continue
             jobs.append((target_udid, bk_path))
-        restore_batch = RestoreBatchGate(udid for udid, _ in jobs)
         with self.lock:
             self._restore_batch_moved_count = 0
+            self._restore_batch_total = len(jobs)
             # Reserve every member before the first thread can finish.
             self.active_restores.update(udid for udid, _ in jobs)
-        self.log("SYSTEM", f"Restore {len(jobs)} máy: hoãn reboot đến khi toàn bộ lệnh restore trong đợt kết thúc.")
+        self.log("SYSTEM", f"Restore {len(jobs)} máy: khởi động lại ngay từng máy ngay khi nạp xong.")
         for target_udid, bk_path in jobs:
             try:
                 threading.Thread(
                     target=self._restore_worker,
                     args=(
                         target_udid, bk_path, target_root, src_label, auto_activate,
-                        set_language, language_preset, True, restore_batch, webclips, auto_block_update,
+                        set_language, language_preset, True, None, webclips, auto_block_update,
                     ),
                     daemon=True,
                 ).start()
@@ -6062,7 +6082,6 @@ class App(tk.Tk):
                 with self.lock:
                     self.active_restores.discard(target_udid)
                 self.operations.end(target_udid, "restore")
-                restore_batch.complete(target_udid)
                 self.log(target_udid, f"Không khởi chạy được Restore: {exc}", is_err=True)
         
         self.after(150, self._hide_confirm_frame)
@@ -6553,6 +6572,7 @@ class App(tk.Tk):
         original_info = None
         restore_ok = False
         slot_held = False
+        reboot_marked = False
         if not SEMAPHORE.acquire(timeout=1):
             if row: row.push_step("Đang chờ slot...")
             SEMAPHORE.acquire()
@@ -6576,7 +6596,9 @@ class App(tk.Tk):
             cmd = ["idevicebackup2", "-u", target_udid, "-s", src_name, "restore", os.path.normpath(base_dir), "--settings", "--remove"]
             if restore_batch is not None:
                 cmd.append("--no-reboot")
-            self.log(target_udid, f"Bắt đầu Restore: {src_name} | hoãn reboot={restore_batch is not None}")
+                self.log(target_udid, f"Bắt đầu Restore: {src_name} | hoãn reboot=True")
+            else:
+                self.log(target_udid, f"Bắt đầu Restore: {src_name} | reboot ngay khi xong")
 
             if row:
                 row.push_step("Restore 0% • Đang khởi chạy")
@@ -6591,9 +6613,17 @@ class App(tk.Tk):
             last_file_update = float("-inf")
 
             def on_line(s, is_err=False):
-                nonlocal last_pct, last_restore_output, saw_file_activity, last_file_update
+                nonlocal last_pct, last_restore_output, saw_file_activity, last_file_update, reboot_marked
                 if not is_err:
                     last_restore_output = time.monotonic()
+                    if (
+                        restore_batch is None
+                        and not reboot_marked
+                        and "restore successful" in str(s or "").lower()
+                    ):
+                        # Khóa thẻ ngay khi iPhone bắt đầu tự reboot trước khi idevicebackup2 thoát.
+                        self.reboot_tracker.mark(target_udid, timeout=135.0)
+                        reboot_marked = True
                     if last_pct <= 0:
                         file_pct = re.match(r"^\[[=> ]+\]\s*(\d+(?:\.\d+)?)%", s)
                         if file_pct or s.startswith(("Sending ", "Receiving ")):
@@ -6648,8 +6678,8 @@ class App(tk.Tk):
                     while not restore_batch.wait(timeout=15):
                         pending = restore_batch.pending_udids()
                         self.log(target_udid, f"Chờ {len(pending)} máy kết thúc Restore trước khi reboot: {', '.join(pending)}", is_warn=True)
-                self.reboot_tracker.mark(target_udid, timeout=135.0)
-                if restore_batch is not None:
+                    self.reboot_tracker.mark(target_udid, timeout=135.0)
+                    reboot_marked = True
                     try:
                         self.log(target_udid, "Cả đợt đã kết thúc truyền dữ liệu. Gửi lệnh reboot.")
                         reboot_rc, reboot_output = run_capture(
@@ -6664,6 +6694,13 @@ class App(tk.Tk):
                     if not reboot_ok:
                         self.reboot_tracker.clear(target_udid)
                         restore_batch.reboot_failed(target_udid)
+                else:
+                    if slot_held:
+                        SEMAPHORE.release()
+                        slot_held = False
+                    if not reboot_marked:
+                        self.reboot_tracker.mark(target_udid, timeout=135.0)
+                        reboot_marked = True
 
                 try:
                     os.makedirs(target_after_restore, exist_ok=True)
@@ -6680,7 +6717,10 @@ class App(tk.Tk):
                     
                     if row:
                         row.set_pct(100)
-                        row.push_step("Hoàn tất Restore 100%" if reboot_ok else "Đã nạp xong • Cần khởi động lại iPhone")
+                        if restore_batch is None:
+                            row.push_step("Hoàn tất 100% • Đang khởi động lại...")
+                        else:
+                            row.push_step("Hoàn tất Restore 100%" if reboot_ok else "Đã nạp xong • Cần khởi động lại iPhone")
 
                     # === TỰ ĐỘNG ACTIVATE SAU RESTORE (nếu bật) ===
                     if auto_activate and reboot_ok:
@@ -6734,6 +6774,8 @@ class App(tk.Tk):
                 SEMAPHORE.release()
             if restore_batch is not None:
                 restore_batch.complete(target_udid)
+            if reboot_marked and not restore_ok:
+                self.reboot_tracker.clear(target_udid)
             if original_info and not restore_ok:
                 # Restore lỗi: trả Info.plist về đúng nguyên trạng để bản backup
                 # không bị mang UDID của máy vừa nạp thất bại.
@@ -6766,9 +6808,9 @@ class App(tk.Tk):
                         daemon=True,
                     ).start()
                 done_count = batch_done_count
-                batch_has_errors = restore_batch is not None and (
-                    done_count != restore_batch.total or restore_batch.reboot_failure_count() > 0
-                )
+                batch_total = restore_batch.total if restore_batch is not None else getattr(self, "_restore_batch_total", done_count)
+                reboot_fail_cnt = restore_batch.reboot_failure_count() if restore_batch is not None else 0
+                batch_has_errors = (batch_total > 0 and done_count != batch_total) or (reboot_fail_cnt > 0)
                 self._set_mascot_state(
                     "alert" if batch_has_errors else "celebrate",
                     count=done_count,
@@ -6778,7 +6820,10 @@ class App(tk.Tk):
                 banner = "=" * 58
                 self.log("SYSTEM", banner, is_warn=True)
                 if batch_has_errors:
-                    self.log("SYSTEM", f"ĐỢT RESTORE KẾT THÚC: đã chuyển {done_count}/{restore_batch.total} máy; {restore_batch.reboot_failure_count()} máy cần reboot thủ công. Kiểm tra máy báo lỗi trước khi chạy tiếp.", is_warn=True)
+                    if reboot_fail_cnt > 0:
+                        self.log("SYSTEM", f"ĐỢT RESTORE KẾT THÚC: đã chuyển {done_count}/{batch_total} máy; {reboot_fail_cnt} máy cần reboot thủ công. Kiểm tra máy báo lỗi trước khi chạy tiếp.", is_warn=True)
+                    else:
+                        self.log("SYSTEM", f"ĐỢT RESTORE KẾT THÚC: đã chuyển {done_count}/{batch_total} máy; có máy nạp lỗi. Kiểm tra máy báo lỗi trước khi chạy tiếp.", is_warn=True)
                 else:
                     self.log("SYSTEM", f"🔔 ĐÃ RESTORE XONG {done_count} MÁY – RÚT TẤT CẢ RA & CẮM ĐỢT MỚI!", is_warn=True)
                     self.log("SYSTEM", "   Các lệnh Restore đã hoàn tất; thiết bị đã được yêu cầu reboot.", is_warn=True)

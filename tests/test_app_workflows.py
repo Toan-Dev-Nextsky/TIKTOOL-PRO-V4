@@ -3276,6 +3276,119 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_poll_once_keeps_cached_info_during_reboot_reconnect_without_ideviceinfo_burst(self):
+        """Máy đang reboot giữ nguyên cache info (trusted=True) dù trust thoáng False rồi True, không gọi _build_info chen lúc đang Restore."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        build_calls = []
+        app = types.SimpleNamespace(
+            operations=BB_RB.OperationRegistry(),
+            reboot_tracker=RebootTracker(),
+            _build_info=lambda u, is_trusted=True: build_calls.append((u, is_trusted)) or {
+                "name": "iPhone", "ios": "26.6.1", "ios_t": (26, 6, 1), "trusted": is_trusted
+            },
+            _queue_poll_sync=lambda *_a: None,
+        )
+        app.operations.begin("u-restoring", "restore")
+        app.reboot_tracker.mark("u-reboot", timeout=135.0)
+        info_cache = {
+            "u-restoring": {"name": "iPhone", "ios": "26.6.1", "ios_t": (26, 6, 1), "trusted": True},
+            "u-reboot": {"name": "iPhone", "ios": "26.6.1", "ios_t": (26, 6, 1), "trusted": True},
+        }
+        ios_retry_ts = {}
+        BB_RB.TRUSTED_CACHE.add("u-restoring")
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                # Nhịp 1: u-reboot vừa kết nối lại sau reboot, check_device_trust thoáng False
+                with patch.object(BB_RB, "poll_connected_udids", return_value=["u-restoring", "u-reboot"]), patch.object(
+                    BB_RB, "check_device_trust", return_value=False
+                ):
+                    BB_RB.App._poll_once(app, executor, info_cache, ios_retry_ts)
+                self.assertEqual([], build_calls)
+                self.assertTrue(info_cache["u-reboot"]["trusted"])
+
+                # Nhịp 2: u-reboot xác nhận trust True trong khi u-restoring vẫn đang truyền dữ liệu
+                with patch.object(BB_RB, "poll_connected_udids", return_value=["u-restoring", "u-reboot"]), patch.object(
+                    BB_RB, "check_device_trust", return_value=True
+                ):
+                    BB_RB.App._poll_once(app, executor, info_cache, ios_retry_ts)
+                self.assertEqual([], build_calls)
+                self.assertTrue(info_cache["u-reboot"]["trusted"])
+        finally:
+            BB_RB.TRUSTED_CACHE.discard("u-restoring")
+            BB_RB.TRUSTED_CACHE.discard("u-reboot")
+
+    def test_auto_reboot_ios27_waits_longer_when_slow_device_still_in_first_reboot(self):
+        """Nếu máy iOS 27 chậm vẫn đang trong reboot_tracker lần 1 thì không cắt ngang sau 35s mà đợi đủ grace 75s để reboot cùng lúc."""
+        app = types.SimpleNamespace(
+            lock=threading.Lock(),
+            operations=BB_RB.OperationRegistry(),
+            active_restores=set(),
+            active_backups=set(),
+            active_activates=set(),
+            auto_activate_queue=[],
+            reboot_tracker=RebootTracker(),
+            _reboot_hidden_cards=set(),
+            var_auto_reboot_ios27=_Value(True),
+            rows={
+                "u27_fast": types.SimpleNamespace(
+                    info={"ios": "27.2", "trusted": True},
+                    push_step=lambda *_a, **_kw: None,
+                    set_pct=lambda *_a, **_kw: None,
+                ),
+                "u27_slow": types.SimpleNamespace(
+                    info={"ios": "27.3", "trusted": True},
+                    push_step=lambda *_a, **_kw: None,
+                    set_pct=lambda *_a, **_kw: None,
+                ),
+            },
+            _require_license=lambda: True,
+            log=lambda *_a, **_kw: None,
+        )
+        app.reboot_tracker.mark("u27_slow", timeout=135.0)
+        app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
+        app._launch_power_worker = types.MethodType(BB_RB.App._launch_power_worker, app)
+        app._reboot_worker = types.MethodType(BB_RB.App._reboot_worker, app)
+
+        poll_calls = [0]
+        mono_values = iter([100.0, 110.0, 120.0, 130.0])
+
+        def fake_connected(timeout=8):
+            poll_calls[0] += 1
+            if poll_calls[0] == 3:
+                app.reboot_tracker.clear("u27_slow")
+            return ["u27_fast", "u27_slow"]
+
+        with patch.object(BB_RB, "POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL", 0), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_REBOOT_MAX_CHECKS", 5
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS", 0.0
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_REBOOTING_GRACE_SECONDS", 75.0
+        ), patch.object(
+            BB_RB.time, "monotonic", side_effect=lambda: next(mono_values)
+        ), patch.object(
+            BB_RB.time, "sleep"
+        ), patch.object(
+            BB_RB, "get_connected_udids", side_effect=fake_connected
+        ), patch.object(
+            BB_RB, "which_tool", return_value="idevicediagnostics.exe"
+        ), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ), patch.object(
+            BB_RB, "run_capture", return_value=(0, "Restarting device.")
+        ) as cap:
+            BB_RB.App._run_post_restore_ios27_reboot_batch(app, ["u27_fast", "u27_slow"])
+
+        self.assertEqual(3, poll_calls[0])
+        self.assertEqual(
+            [
+                ["idevicediagnostics.exe", "-u", "u27_fast", "restart"],
+                ["idevicediagnostics.exe", "-u", "u27_slow", "restart"],
+            ],
+            [c.args[0] for c in cap.call_args_list],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
