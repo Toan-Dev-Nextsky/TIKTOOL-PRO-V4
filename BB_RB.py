@@ -214,9 +214,12 @@ AUTO_ACTIVATE_READY_INTERVAL_SECONDS = 3
 AUTO_ACTIVATE_STABLE_SAMPLES = 3
 AUTO_ACTIVATE_LOCKDOWN_TIMEOUT = 30
 POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL = 2.0
-POST_RESTORE_IOS27_REBOOT_MAX_CHECKS = 75
+POST_RESTORE_IOS27_REBOOT_MAX_CHECKS = 90
 POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS = 35.0
 POST_RESTORE_IOS27_REBOOTING_GRACE_SECONDS = 75.0
+POST_RESTORE_IOS27_MIN_SETTLE_SECONDS = 15.0
+POST_RESTORE_IOS27_APP_READY_MAX_WAIT_SECONDS = 35.0
+POST_RESTORE_IOS27_APP_CHECK_MIN_RETRY_SECONDS = 6.0
 # Sau Restore + Reboot, dịch vụ MCInstall/profiled trên iOS có thể cần ~170-185s mới sẵn sàng.
 # Dùng timeout ngắn (12s) ở các lần thử đầu để bắt nhịp ngay khi iOS mở khóa thay vì treo kịch 30s x 2,
 # vẫn giữ tổng ngân sách chờ ~93s (tương đương 30s x 3) với lần cuối 25s cho USB tải nặng.
@@ -706,6 +709,38 @@ def uninstall_app_any(udid, bundle_ids, label_name, card, log_fn):
             card.set_pct(100)
         card.push_step(f"Gỡ {label_name} {'thành công' if ok else 'bỏ qua'}")
     return ok
+
+
+ALL_TIKTOK_BUNDLE_IDS = tuple(BIDS_TIKTOK + BIDS_TIKTOK_LITE + BIDS_TIKTOK_PRO)
+
+
+def parse_installed_bundle_ids(output):
+    """Phân tích đầu ra `ideviceinstaller list` thành tập bundle ID chữ thường."""
+    installed = set()
+    for ln in (output or "").splitlines():
+        raw = ln.strip()
+        if not raw:
+            continue
+        bid = raw.split(",", 1)[0].split(" - ", 1)[0].strip().lower()
+        if not bid or bid == "cfbundleidentifier":
+            continue
+        installed.add(bid)
+    return installed
+
+
+def check_ios27_post_restore_ready(udid, timeout=8):
+    """Kiểm tra `installd` trên iOS 27 đã mở cổng và nhìn thấy gói TikTok hay chưa."""
+    inst_exe = which_tool("ideviceinstaller")
+    if not inst_exe:
+        return True, "không có ideviceinstaller; dùng mốc ổn định"
+    rc, out = run_capture([inst_exe, "-u", udid, "list"], timeout=timeout)
+    if rc != 0:
+        return False, f"installd chưa sẵn sàng (rc={rc})"
+    installed = parse_installed_bundle_ids(out)
+    for bid in ALL_TIKTOK_BUNDLE_IDS:
+        if bid.lower() in installed:
+            return True, f"installd thấy {bid}"
+    return False, "installd chưa thấy gói TikTok"
 
 
 # ================== THANH TIẾN TRÌNH GRADIENT HIỆN ĐẠI ==================
@@ -1491,6 +1526,7 @@ class App(tk.Tk):
         self.operations = OperationRegistry()
         self.reboot_tracker = RebootTracker()
         self._reboot_hidden_cards = set()
+        self._reboot_reconnected_at = {}
         self.process_runner = PROCESS_RUNNER
         self.log_file_lock = threading.Lock()
         self.log_file_path = os.path.join(
@@ -3390,7 +3426,7 @@ class App(tk.Tk):
             return False
 
     def _run_post_restore_ios27_reboot_batch(self, targets):
-        """Đợi TẤT CẢ iPhone iOS 27+ trong đợt Restore kết nối lại & sẵn sàng rồi mới khởi động lại đồng loạt."""
+        """Đợi TẤT CẢ iPhone iOS 27+ trong đợt Restore kết nối lại, ổn định + sẵn sàng installd rồi mới khởi động lại đồng loạt."""
         pending = []
         for u in targets:
             if u not in pending:
@@ -3401,11 +3437,33 @@ class App(tk.Tk):
         ready_to_reboot = []
         rebooted = []
         first_ready_at = None
+        reconnected_at = {}
+        app_check_started_at = {}
+        logged_settling = set()
         last_connected = set()
         self.log(
             "SYSTEM",
             f"⚡ Tự Reboot iOS 27 sau Restore: đang chờ đủ {total_targets} máy iOS 27+ sáng đèn để khởi động lại cùng lúc...",
         )
+
+        def _read_saved_reconn(u, lock_obj):
+            reconn_map = getattr(self, "_reboot_reconnected_at", None)
+            if not isinstance(reconn_map, dict):
+                return None
+            if lock_obj is not None:
+                with lock_obj:
+                    return reconn_map.get(u)
+            return reconn_map.get(u)
+
+        def _clear_saved_reconn(u, lock_obj):
+            reconn_map = getattr(self, "_reboot_reconnected_at", None)
+            if not isinstance(reconn_map, dict):
+                return
+            if lock_obj is not None:
+                with lock_obj:
+                    reconn_map.pop(u, None)
+            else:
+                reconn_map.pop(u, None)
 
         for _ in range(POST_RESTORE_IOS27_REBOOT_MAX_CHECKS):
             if not App._auto_reboot_ios27_enabled(self):
@@ -3418,10 +3476,14 @@ class App(tk.Tk):
                     busy_batch = bool(getattr(self, "active_restores", None) or getattr(self, "active_backups", None))
             else:
                 busy_batch = bool(getattr(self, "active_restores", None) or getattr(self, "active_backups", None))
+            now_mono = time.monotonic()
 
             newly_ready = []
             for udid in list(pending):
                 if udid not in last_connected:
+                    reconnected_at.pop(udid, None)
+                    app_check_started_at.pop(udid, None)
+                    _clear_saved_reconn(udid, lock)
                     continue
                 if lock is not None:
                     with lock:
@@ -3439,19 +3501,68 @@ class App(tk.Tk):
                     )
                     busy_reason = None if waiting_first_reboot else App._device_busy_reason_unlocked(self, udid)
                 if waiting_first_reboot:
+                    reconnected_at.pop(udid, None)
+                    app_check_started_at.pop(udid, None)
+                    _clear_saved_reconn(udid, lock)
                     continue
-                pending.remove(udid)
                 if busy_reason is not None:
+                    pending.remove(udid)
+                    reconnected_at.pop(udid, None)
+                    app_check_started_at.pop(udid, None)
                     self.log(
                         udid,
                         f"Bỏ qua Tự Reboot iOS 27: thiết bị đang bận ({busy_reason}).",
                         is_warn=True,
                     )
                     continue
+
+                if udid not in reconnected_at:
+                    saved_ts = _read_saved_reconn(udid, lock)
+                    if isinstance(saved_ts, (int, float)) and saved_ts <= now_mono:
+                        reconnected_at[udid] = float(saved_ts)
+                    else:
+                        reconnected_at[udid] = now_mono
+                first_seen = reconnected_at[udid]
+                settled = max(0.0, now_mono - first_seen)
+                min_settle = max(0.0, float(POST_RESTORE_IOS27_MIN_SETTLE_SECONDS))
+                rows_map = getattr(self, "rows", {}) or {}
+                card = rows_map.get(udid)
+                if settled < min_settle:
+                    if card is not None and hasattr(card, "push_step"):
+                        card.push_step(f"Chờ ổn định iOS 27 ({int(settled)}/{int(min_settle)}s)...")
+                    if udid not in logged_settling:
+                        logged_settling.add(udid)
+                        self.log(
+                            udid,
+                            f"⏳ Đã sáng đèn — chờ ổn định tối thiểu {min_settle:.0f}s + kiểm tra installd trước khi reboot...",
+                        )
+                    continue
+
+                check_start = app_check_started_at.setdefault(udid, now_mono)
+                check_elapsed = max(0.0, now_mono - check_start)
+                min_retry = max(0.0, float(POST_RESTORE_IOS27_APP_CHECK_MIN_RETRY_SECONDS))
+                app_ready, ready_detail = check_ios27_post_restore_ready(udid)
+                max_app_wait = max(min_settle, float(POST_RESTORE_IOS27_APP_READY_MAX_WAIT_SECONDS))
+                if not app_ready:
+                    if settled < max_app_wait or check_elapsed < min_retry:
+                        if card is not None and hasattr(card, "push_step"):
+                            card.push_step(f"Chờ installd nhận TikTok ({int(settled)}/{int(max_app_wait)}s)...")
+                        continue
+                    self.log(
+                        udid,
+                        f"⚠️ iOS 27 đã ổn định {settled:.0f}s nhưng {ready_detail}; vẫn đưa vào nhóm reboot để tránh treo đợt.",
+                        is_warn=True,
+                    )
+                else:
+                    self.log(udid, f"✓ iOS 27 sẵn sàng reboot (ổn định {settled:.1f}s, {ready_detail}).")
+
+                pending.remove(udid)
+                reconnected_at.pop(udid, None)
+                app_check_started_at.pop(udid, None)
                 ready_to_reboot.append(udid)
                 newly_ready.append(udid)
                 if first_ready_at is None:
-                    first_ready_at = time.monotonic()
+                    first_ready_at = now_mono
 
             if not pending and not busy_batch:
                 break
@@ -3466,14 +3577,14 @@ class App(tk.Tk):
                         tracker = getattr(self, "reboot_tracker", None)
                         hidden = getattr(self, "_reboot_hidden_cards", ())
                         any_pending_rebooting = any(
-                            (tracker is not None and tracker.is_waiting(u)) or u in hidden
+                            (tracker is not None and tracker.is_waiting(u)) or u in hidden or u in reconnected_at
                             for u in pending
                         )
                 else:
                     tracker = getattr(self, "reboot_tracker", None)
                     hidden = getattr(self, "_reboot_hidden_cards", ())
                     any_pending_rebooting = any(
-                        (tracker is not None and tracker.is_waiting(u)) or u in hidden
+                        (tracker is not None and tracker.is_waiting(u)) or u in hidden or u in reconnected_at
                         for u in pending
                     )
                 straggler_grace = (
@@ -3481,7 +3592,7 @@ class App(tk.Tk):
                     if any_pending_rebooting
                     else POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS
                 )
-                if (time.monotonic() - first_ready_at) >= straggler_grace:
+                if (now_mono - first_ready_at) >= straggler_grace:
                     break
             if newly_ready and pending:
                 rows_map = getattr(self, "rows", {}) or {}
@@ -3535,6 +3646,9 @@ class App(tk.Tk):
 
         if not final_targets:
             return
+
+        for udid in final_targets:
+            _clear_saved_reconn(udid, lock)
 
         self.log(
             "SYSTEM",
@@ -5336,9 +5450,11 @@ class App(tk.Tk):
             untrusted_cnt = 0
             now_ts = time.time()
             hidden = self.__dict__.setdefault("_reboot_hidden_cards", set())
+            reconnected_map = self.__dict__.setdefault("_reboot_reconnected_at", {})
 
             for udid in list(self.rows.keys()):
                 if udid not in current_udids:
+                    reconnected_map.pop(udid, None)
                     if self.reboot_tracker.is_waiting(udid, now=now_ts):
                         # Ghi nhận máy đã thật sự rút khỏi USB để phân biệt
                         # "chưa kịp reboot" với "đã reboot xong và cắm lại".
@@ -5387,10 +5503,13 @@ class App(tk.Tk):
                         # (chưa kịp reboot), khóa mất tác dụng và thẻ bị xoá oan.
                         if trust_results.get(udid, False) and self.reboot_tracker.saw_absence(udid):
                             self.reboot_tracker.clear(udid)
+                            reconnected_map[udid] = time.monotonic()
                             self.log(udid, f"Đã kết nối lại sau khởi động lại: {card.info.get('name', 'iPhone')} • iOS {card.info.get('ios', '?')}")
                             operations = getattr(self, "operations", None)
                             if operations is None or udid not in operations.snapshot():
                                 card.push_step("Hoàn tất • Đã kết nối lại")
+                        else:
+                            reconnected_map.pop(udid, None)
                     else:
                         new_info = info_results.get(udid)
                         trust_changed = card.info.get("trusted") != is_trusted
@@ -5918,6 +6037,14 @@ class App(tk.Tk):
 
             if hasattr(self, "_last_progress_log") and isinstance(self._last_progress_log, dict):
                 self._last_progress_log[target_udid] = None
+            reconn_map = getattr(self, "_reboot_reconnected_at", None)
+            if isinstance(reconn_map, dict):
+                lock_obj = getattr(self, "lock", None)
+                if lock_obj is not None:
+                    with lock_obj:
+                        reconn_map.pop(target_udid, None)
+                else:
+                    reconn_map.pop(target_udid, None)
             last_pct = -1
             restore_started = time.monotonic()
             last_restore_output = restore_started
@@ -5935,6 +6062,14 @@ class App(tk.Tk):
                     ):
                         # Khóa thẻ ngay khi iPhone bắt đầu tự reboot trước khi idevicebackup2 thoát.
                         self.reboot_tracker.mark(target_udid, timeout=135.0)
+                        reconn_map_line = getattr(self, "_reboot_reconnected_at", None)
+                        if isinstance(reconn_map_line, dict):
+                            lock_obj = getattr(self, "lock", None)
+                            if lock_obj is not None:
+                                with lock_obj:
+                                    reconn_map_line.pop(target_udid, None)
+                            else:
+                                reconn_map_line.pop(target_udid, None)
                         reboot_marked = True
                     if last_pct <= 0:
                         file_pct = re.match(r"^\[[=> ]+\]\s*(\d+(?:\.\d+)?)%", s)

@@ -2822,6 +2822,10 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         with patch.object(BB_RB, "POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL", 0), patch.object(
             BB_RB, "POST_RESTORE_IOS27_REBOOT_MAX_CHECKS", 3
         ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_MIN_SETTLE_SECONDS", 0.0
+        ), patch.object(
+            BB_RB, "check_ios27_post_restore_ready", return_value=(True, "installd thấy com.ss.iphone.ugc.tiktok.lite")
+        ), patch.object(
             BB_RB.time, "sleep", side_effect=sleeps.append
         ), patch.object(
             BB_RB, "get_connected_udids", side_effect=fake_connected
@@ -2965,6 +2969,10 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         ), patch.object(
             BB_RB, "POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS", 35.0
         ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_MIN_SETTLE_SECONDS", 0.0
+        ), patch.object(
+            BB_RB, "check_ios27_post_restore_ready", return_value=(True, "installd thấy com.ss.iphone.ugc.tiktok.lite")
+        ), patch.object(
             BB_RB.time, "sleep"
         ) as sleep_mock, patch.object(
             BB_RB, "which_tool", return_value="idevicediagnostics.exe"
@@ -3018,6 +3026,10 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             BB_RB, "POST_RESTORE_IOS27_REBOOT_MAX_CHECKS", 5
         ), patch.object(
             BB_RB, "POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS", 0.0
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_MIN_SETTLE_SECONDS", 0.0
+        ), patch.object(
+            BB_RB, "check_ios27_post_restore_ready", return_value=(True, "installd thấy com.ss.iphone.ugc.tiktok.lite")
         ), patch.object(
             BB_RB.time, "sleep"
         ), patch.object(
@@ -3279,6 +3291,10 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         ), patch.object(
             BB_RB, "POST_RESTORE_IOS27_REBOOTING_GRACE_SECONDS", 75.0
         ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_MIN_SETTLE_SECONDS", 0.0
+        ), patch.object(
+            BB_RB, "check_ios27_post_restore_ready", return_value=(True, "installd thấy com.ss.iphone.ugc.tiktok.lite")
+        ), patch.object(
             BB_RB.time, "monotonic", side_effect=lambda: next(mono_values)
         ), patch.object(
             BB_RB.time, "sleep"
@@ -3428,6 +3444,414 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 self.assertTrue(getattr(frame, bname).winfo_exists())
         finally:
             root.destroy()
+
+    def test_auto_reboot_ios27_waits_for_per_device_settle_and_installd_tiktok(self):
+        """iOS 27 vừa sáng đèn phải đợi ổn định tối thiểu 15s (reset nếu rớt USB) và thấy TikTok qua installd mới reboot."""
+        messages = []
+        steps_seen = []
+        app = types.SimpleNamespace(
+            lock=threading.Lock(),
+            operations=BB_RB.OperationRegistry(),
+            active_restores=set(),
+            active_backups=set(),
+            active_activates=set(),
+            auto_activate_queue=[],
+            reboot_tracker=RebootTracker(),
+            _reboot_hidden_cards=set(),
+            var_auto_reboot_ios27=_Value(True),
+            rows={
+                "u27_last": types.SimpleNamespace(
+                    info={"ios": "27.3", "trusted": True},
+                    push_step=lambda msg: steps_seen.append(msg),
+                    set_pct=lambda *_a, **_kw: None,
+                ),
+            },
+            _require_license=lambda: True,
+            log=lambda udid, msg, **kwargs: messages.append((udid, msg, kwargs)),
+        )
+        app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
+        app._launch_power_worker = types.MethodType(BB_RB.App._launch_power_worker, app)
+        app._reboot_worker = types.MethodType(BB_RB.App._reboot_worker, app)
+
+        # Polls:
+        # 1 (t=100): connected, first_seen=100 -> settled=0 < 15 -> wait
+        # 2 (t=110): connected -> settled=10 < 15 -> wait
+        # 3 (t=112): disconnected -> reset reconnected_at
+        # 4 (t=114): reconnected -> first_seen=114 -> settled=0 < 15 -> wait
+        # 5 (t=130): connected -> settled=16 >= 15, ideviceinstaller returns rc=1 -> wait
+        # 6 (t=132): connected -> settled=18 >= 15, ideviceinstaller returns only notes.3u -> wait
+        # 7 (t=134): connected -> settled=20 >= 15, ideviceinstaller returns tiktok.lite -> ready & reboot!
+        poll_calls = [0]
+        mono_values = iter([100.0, 110.0, 112.0, 114.0, 130.0, 132.0, 134.0])
+
+        def fake_connected(timeout=8):
+            poll_calls[0] += 1
+            if poll_calls[0] == 3:
+                return []
+            return ["u27_last"]
+
+        def fake_which(name):
+            if name == "ideviceinstaller":
+                return "ideviceinstaller.exe"
+            if name == "idevicediagnostics":
+                return "idevicediagnostics.exe"
+            return None
+
+        run_capture_calls = []
+
+        def fake_run_capture(cmd, timeout=30):
+            run_capture_calls.append(list(cmd))
+            if cmd[0] == "ideviceinstaller.exe":
+                idx = sum(1 for c in run_capture_calls if c[0] == "ideviceinstaller.exe")
+                if idx == 1:
+                    return (1, "ERROR: Could not connect to lockdownd")
+                if idx == 2:
+                    return (0, 'CFBundleIdentifier, CFBundleShortVersionString, CFBundleDisplayName\nnotes.3u, "2.1.3", "3uTools"')
+                return (
+                    0,
+                    'CFBundleIdentifier, CFBundleShortVersionString, CFBundleDisplayName\ncom.ss.iphone.ugc.tiktok.lite, "48.1.0", "TikTokLite"\nnotes.3u, "2.1.3", "3uTools"',
+                )
+            return (0, "Restarting device.")
+
+        with patch.object(BB_RB, "POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL", 0), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_REBOOT_MAX_CHECKS", 10
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_MIN_SETTLE_SECONDS", 15.0
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_APP_READY_MAX_WAIT_SECONDS", 35.0
+        ), patch.object(
+            BB_RB.time, "monotonic", side_effect=lambda: next(mono_values)
+        ), patch.object(
+            BB_RB.time, "sleep"
+        ), patch.object(
+            BB_RB, "get_connected_udids", side_effect=fake_connected
+        ), patch.object(
+            BB_RB, "which_tool", side_effect=fake_which
+        ), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ), patch.object(
+            BB_RB, "run_capture", side_effect=fake_run_capture
+        ):
+            BB_RB.App._run_post_restore_ios27_reboot_batch(app, ["u27_last"])
+
+        self.assertEqual(7, poll_calls[0])
+        installer_calls = [c for c in run_capture_calls if c[0] == "ideviceinstaller.exe"]
+        restart_calls = [c for c in run_capture_calls if c[0] == "idevicediagnostics.exe"]
+        self.assertEqual(3, len(installer_calls))
+        self.assertEqual([["idevicediagnostics.exe", "-u", "u27_last", "restart"]], restart_calls)
+        self.assertTrue(any("Chờ ổn định iOS 27" in s for s in steps_seen))
+        self.assertTrue(any("Chờ installd nhận TikTok" in s for s in steps_seen))
+        self.assertTrue(
+            any(
+                u == "u27_last" and "installd thấy com.ss.iphone.ugc.tiktok.lite" in m
+                for u, m, _ in messages
+            )
+        )
+
+    def test_auto_reboot_ios27_app_ready_timeout_fallback_and_bundle_id_parsing(self):
+        """Kiểm tra parse_installed_bundle_ids, check_ios27_post_restore_ready và cơ chế fallback sau 35s nếu thiếu TikTok."""
+        parsed = BB_RB.parse_installed_bundle_ids(
+            'CFBundleIdentifier, CFBundleShortVersionString, CFBundleDisplayName\n'
+            'com.example.com.ss.iphone.ugc.tiktok, "1.0", "Decoy"\n'
+            'com.ss.iphone.ugc.tiktok.lite, "48.1.0", "TikTokLite"\n'
+            'notes.3u - 2.1.3 - 3uTools\n'
+        )
+        self.assertEqual(
+            {"com.example.com.ss.iphone.ugc.tiktok", "com.ss.iphone.ugc.tiktok.lite", "notes.3u"},
+            parsed,
+        )
+
+        # Decoy substring không được tính là match thật
+        with patch.object(BB_RB, "which_tool", return_value="ideviceinstaller.exe"), patch.object(
+            BB_RB, "run_capture", return_value=(0, 'CFBundleIdentifier\ncom.example.com.ss.iphone.ugc.tiktok, "1.0", "Decoy"')
+        ):
+            ok, detail = BB_RB.check_ios27_post_restore_ready("u27")
+        self.assertFalse(ok)
+        self.assertIn("chưa thấy gói TikTok", detail)
+
+        # Match chính xác cho TikTok / Musically / TikTok Pro
+        for bid in ("com.ss.iphone.ugc.tiktok.lite", "com.zhiliaoapp.musically", "com.ss.iphone.ugc.tiktok.pro"):
+            with patch.object(BB_RB, "which_tool", return_value="ideviceinstaller.exe"), patch.object(
+                BB_RB, "run_capture", return_value=(0, f'CFBundleIdentifier\n{bid}, "1.0", "App"')
+            ):
+                ok, detail = BB_RB.check_ios27_post_restore_ready("u27")
+            self.assertTrue(ok)
+            self.assertIn(bid, detail)
+
+        # Thiếu ideviceinstaller -> fallback trả True dựa vào mốc ổn định
+        with patch.object(BB_RB, "which_tool", return_value=None):
+            ok, detail = BB_RB.check_ios27_post_restore_ready("u27")
+        self.assertTrue(ok)
+        self.assertIn("không có ideviceinstaller", detail)
+
+        # Trong _run_post_restore_ios27_reboot_batch: vượt quá 15s (t=120) vẫn đợi, tới >=35s (t=136) mới fallback reboot kèm warning
+        messages = []
+        app = types.SimpleNamespace(
+            lock=threading.Lock(),
+            operations=BB_RB.OperationRegistry(),
+            active_restores=set(),
+            active_backups=set(),
+            active_activates=set(),
+            auto_activate_queue=[],
+            reboot_tracker=RebootTracker(),
+            _reboot_hidden_cards=set(),
+            var_auto_reboot_ios27=_Value(True),
+            rows={
+                "u27_notik": types.SimpleNamespace(
+                    info={"ios": "27.2", "trusted": True},
+                    push_step=lambda *_a, **_kw: None,
+                    set_pct=lambda *_a, **_kw: None,
+                ),
+            },
+            _require_license=lambda: True,
+            log=lambda udid, msg, **kwargs: messages.append((udid, msg, kwargs)),
+        )
+        app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
+        app._launch_power_worker = types.MethodType(BB_RB.App._launch_power_worker, app)
+        app._reboot_worker = types.MethodType(BB_RB.App._reboot_worker, app)
+
+        mono_values = iter([100.0, 120.0, 134.0, 136.0])
+
+        def fake_which(name):
+            if name == "ideviceinstaller":
+                return "ideviceinstaller.exe"
+            if name == "idevicediagnostics":
+                return "idevicediagnostics.exe"
+            return None
+
+        run_capture_calls = []
+
+        def fake_run_capture(cmd, timeout=30):
+            run_capture_calls.append(list(cmd))
+            if cmd[0] == "ideviceinstaller.exe":
+                return (0, 'CFBundleIdentifier, CFBundleShortVersionString, CFBundleDisplayName\nnotes.3u, "2.1.3", "3uTools"')
+            return (0, "Restarting device.")
+
+        with patch.object(BB_RB, "POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL", 0), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_REBOOT_MAX_CHECKS", 10
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_MIN_SETTLE_SECONDS", 15.0
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_APP_READY_MAX_WAIT_SECONDS", 35.0
+        ), patch.object(
+            BB_RB.time, "monotonic", side_effect=lambda: next(mono_values)
+        ), patch.object(
+            BB_RB.time, "sleep"
+        ), patch.object(
+            BB_RB, "get_connected_udids", return_value=["u27_notik"]
+        ), patch.object(
+            BB_RB, "which_tool", side_effect=fake_which
+        ), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ), patch.object(
+            BB_RB, "run_capture", side_effect=fake_run_capture
+        ):
+            BB_RB.App._run_post_restore_ios27_reboot_batch(app, ["u27_notik"])
+
+        installer_calls = [c for c in run_capture_calls if c[0] == "ideviceinstaller.exe"]
+        restart_calls = [c for c in run_capture_calls if c[0] == "idevicediagnostics.exe"]
+        self.assertEqual(3, len(installer_calls))  # checks at t=120, 134, 136
+        self.assertEqual([["idevicediagnostics.exe", "-u", "u27_notik", "restart"]], restart_calls)
+        self.assertTrue(
+            any(
+                u == "u27_notik"
+                and kwargs.get("is_warn")
+                and "vẫn đưa vào nhóm reboot để tránh treo đợt" in m
+                for u, m, kwargs in messages
+            )
+        )
+
+    def test_auto_reboot_ios27_uses_pre_recorded_reconnect_timestamp_and_retries_transient_installd(self):
+        """_sync_cards ghi mốc sáng đèn thực; Tự Reboot iOS 27 dùng lại để bỏ qua chờ 15s thừa và vẫn retry nếu installd lỗi thoáng qua."""
+        # 1) Kiểm tra _sync_cards ghi & xóa _reboot_reconnected_at
+        card = types.SimpleNamespace(
+            info={"name": "iPhone", "ios": "27.2", "trusted": True},
+            push_step=lambda *_a, **_kw: None,
+            set_pct=lambda *_a, **_kw: None,
+            set_slot=lambda *_a, **_kw: None,
+            grid_forget=lambda: None,
+            grid=lambda **_kw: None,
+            destroy=lambda: None,
+            update_trust_status=lambda *_a, **_kw: None,
+        )
+        lbl = types.SimpleNamespace(config=lambda **_kw: None)
+        sync_app = types.SimpleNamespace(
+            rows={"u27_early": card},
+            lock=threading.Lock(),
+            reboot_tracker=RebootTracker(),
+            _reboot_hidden_cards=set(),
+            _reboot_reconnected_at={},
+            log=lambda *_a, **_kw: None,
+            _build_info=lambda udid, is_trusted=True: {"name": "iPhone", "ios": "27.2", "trusted": is_trusted},
+            _relayout_cards=lambda: None,
+            _refresh_mascot_state=lambda *_a, **_kw: None,
+            lbl_dev_count=lbl,
+            lbl_trust_count=lbl,
+            lbl_untrust_count=lbl,
+            lbl_log_dev_info=lbl,
+        )
+        sync_app.reboot_tracker.mark("u27_early", timeout=135.0)
+        with patch.object(BB_RB.time, "monotonic", return_value=100.0):
+            BB_RB.App._sync_cards(sync_app, ["u27_early"], {"u27_early": True})
+            self.assertNotIn("u27_early", sync_app._reboot_reconnected_at)
+            BB_RB.App._sync_cards(sync_app, [], {})
+            self.assertNotIn("u27_early", sync_app._reboot_reconnected_at)
+            BB_RB.App._sync_cards(sync_app, ["u27_early"], {"u27_early": True})
+        self.assertEqual(100.0, sync_app._reboot_reconnected_at["u27_early"])
+
+        # Rút USB -> xóa mốc đã ghi
+        BB_RB.App._sync_cards(sync_app, [], {})
+        self.assertNotIn("u27_early", sync_app._reboot_reconnected_at)
+
+        # 2) Máy đã sáng đèn sẵn từ t=100.0; batch bắt đầu lúc t=146.0 -> kiểm tra installd 1 lần rồi reboot ngay (0 lần sleep)
+        messages = []
+        app = types.SimpleNamespace(
+            lock=threading.Lock(),
+            operations=BB_RB.OperationRegistry(),
+            active_restores=set(),
+            active_backups=set(),
+            active_activates=set(),
+            auto_activate_queue=[],
+            reboot_tracker=RebootTracker(),
+            _reboot_hidden_cards=set(),
+            _reboot_reconnected_at={"u27_early": 100.0},
+            var_auto_reboot_ios27=_Value(True),
+            rows={
+                "u27_early": types.SimpleNamespace(
+                    info={"ios": "27.2", "trusted": True},
+                    push_step=lambda *_a, **_kw: None,
+                    set_pct=lambda *_a, **_kw: None,
+                ),
+            },
+            _require_license=lambda: True,
+            log=lambda udid, msg, **kwargs: messages.append((udid, msg, kwargs)),
+        )
+        app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
+        app._launch_power_worker = types.MethodType(BB_RB.App._launch_power_worker, app)
+        app._reboot_worker = types.MethodType(BB_RB.App._reboot_worker, app)
+
+        def fake_which(name):
+            if name == "ideviceinstaller":
+                return "ideviceinstaller.exe"
+            if name == "idevicediagnostics":
+                return "idevicediagnostics.exe"
+            return None
+
+        calls_fast = []
+
+        def fake_run_fast(cmd, timeout=30):
+            calls_fast.append(list(cmd))
+            if cmd[0] == "ideviceinstaller.exe":
+                return (0, 'CFBundleIdentifier\ncom.ss.iphone.ugc.tiktok.lite, "48.1.0", "TikTokLite"')
+            return (0, "Restarting device.")
+
+        sleeps_fast = []
+        with patch.object(BB_RB, "POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL", 2.0), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_REBOOT_MAX_CHECKS", 10
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_MIN_SETTLE_SECONDS", 15.0
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_APP_READY_MAX_WAIT_SECONDS", 35.0
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_APP_CHECK_MIN_RETRY_SECONDS", 6.0
+        ), patch.object(
+            BB_RB.time, "monotonic", return_value=146.0
+        ), patch.object(
+            BB_RB.time, "sleep", side_effect=sleeps_fast.append
+        ), patch.object(
+            BB_RB, "get_connected_udids", return_value=["u27_early"]
+        ), patch.object(
+            BB_RB, "which_tool", side_effect=fake_which
+        ), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ), patch.object(
+            BB_RB, "run_capture", side_effect=fake_run_fast
+        ):
+            BB_RB.App._run_post_restore_ios27_reboot_batch(app, ["u27_early"])
+
+        self.assertEqual([], sleeps_fast)
+        self.assertEqual(
+            [
+                ["ideviceinstaller.exe", "-u", "u27_early", "list"],
+                ["idevicediagnostics.exe", "-u", "u27_early", "restart"],
+            ],
+            calls_fast,
+        )
+        self.assertNotIn("u27_early", app._reboot_reconnected_at)
+        self.assertTrue(
+            any(u == "u27_early" and "ổn định 46.0s, installd thấy com.ss.iphone.ugc.tiktok.lite" in m for u, m, _ in messages)
+        )
+
+        # 3) Máy đã sáng đèn >=35s (t=100 -> 146) nhưng installd lỗi thoáng qua ở poll #1: KHÔNG fallback ngay, phải retry ít nhất MIN_RETRY_SECONDS
+        messages_retry = []
+        app_retry = types.SimpleNamespace(
+            lock=threading.Lock(),
+            operations=BB_RB.OperationRegistry(),
+            active_restores=set(),
+            active_backups=set(),
+            active_activates=set(),
+            auto_activate_queue=[],
+            reboot_tracker=RebootTracker(),
+            _reboot_hidden_cards=set(),
+            _reboot_reconnected_at={"u27_early": 100.0},
+            var_auto_reboot_ios27=_Value(True),
+            rows={
+                "u27_early": types.SimpleNamespace(
+                    info={"ios": "27.2", "trusted": True},
+                    push_step=lambda *_a, **_kw: None,
+                    set_pct=lambda *_a, **_kw: None,
+                ),
+            },
+            _require_license=lambda: True,
+            log=lambda udid, msg, **kwargs: messages_retry.append((udid, msg, kwargs)),
+        )
+        app_retry._begin_operation = types.MethodType(BB_RB.App._begin_operation, app_retry)
+        app_retry._launch_power_worker = types.MethodType(BB_RB.App._launch_power_worker, app_retry)
+        app_retry._reboot_worker = types.MethodType(BB_RB.App._reboot_worker, app_retry)
+
+        calls_retry = []
+
+        def fake_run_retry(cmd, timeout=30):
+            calls_retry.append(list(cmd))
+            if cmd[0] == "ideviceinstaller.exe":
+                inst_idx = sum(1 for c in calls_retry if c[0] == "ideviceinstaller.exe")
+                if inst_idx == 1:
+                    return (1, "ERROR: lockdownd busy")
+                return (0, 'CFBundleIdentifier\ncom.ss.iphone.ugc.tiktok.lite, "48.1.0", "TikTokLite"')
+            return (0, "Restarting device.")
+
+        mono_retry = iter([146.0, 148.0])
+        with patch.object(BB_RB, "POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL", 0), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_REBOOT_MAX_CHECKS", 5
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_MIN_SETTLE_SECONDS", 15.0
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_APP_READY_MAX_WAIT_SECONDS", 35.0
+        ), patch.object(
+            BB_RB, "POST_RESTORE_IOS27_APP_CHECK_MIN_RETRY_SECONDS", 6.0
+        ), patch.object(
+            BB_RB.time, "monotonic", side_effect=lambda: next(mono_retry)
+        ), patch.object(
+            BB_RB.time, "sleep"
+        ), patch.object(
+            BB_RB, "get_connected_udids", return_value=["u27_early"]
+        ), patch.object(
+            BB_RB, "which_tool", side_effect=fake_which
+        ), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ), patch.object(
+            BB_RB, "run_capture", side_effect=fake_run_retry
+        ):
+            BB_RB.App._run_post_restore_ios27_reboot_batch(app_retry, ["u27_early"])
+
+        installer_retry_calls = [c for c in calls_retry if c[0] == "ideviceinstaller.exe"]
+        restart_retry_calls = [c for c in calls_retry if c[0] == "idevicediagnostics.exe"]
+        self.assertEqual(2, len(installer_retry_calls))
+        self.assertEqual([["idevicediagnostics.exe", "-u", "u27_early", "restart"]], restart_retry_calls)
+        self.assertFalse(any(kwargs.get("is_warn") for _, _, kwargs in messages_retry))
+        self.assertTrue(
+            any(u == "u27_early" and "installd thấy com.ss.iphone.ugc.tiktok.lite" in m for u, m, _ in messages_retry)
+        )
 
 
 if __name__ == "__main__":

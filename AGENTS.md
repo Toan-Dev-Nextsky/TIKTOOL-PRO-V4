@@ -42,10 +42,11 @@ TIKTOOL PRO V4 (`BB_RB.py`) is a Windows Tkinter/ttk desktop application for man
 - Responsive scaling: 4 columns (< 1750px), 5 columns (1750px - 2200px), 6 columns (>= 2200px).
 - Device card inner text: `lbl_sub` uses `Consolas 8` for Model/ECID, and `udid_short` formats intelligently so lines never overflow in 4 columns.
 
-## iOS 27+ Batch Reboot & Auto-Reboot (Updated 2026-12-11)
+## iOS 27+ Batch Reboot & Auto-Reboot (Updated 2026-12-12)
 - **Manual Batch Reboot**: `btn_reboot_ios27` (`↻ Reboot iOS 27 (N)`) in `frame_log_head` calls `batch_reboot_ios27`, rebooting only idle iOS 27+ devices (`_idle_ios27_udids_unlocked`). Per-card reboot buttons were removed.
 - **Post-Restore Auto-Reboot** (`autoRebootIos27`, default `False`): `chk_auto_reboot_ios27` triggers `_run_post_restore_ios27_reboot_batch` **only after pure Restore** (`not auto_activate`). Batch/Auto Activate never triggers auto-reboot because iOS 27+ does not lose TikTok when activated.
-- **Simultaneous Execution & Lockdownd Retry**: `_run_post_restore_ios27_reboot_batch` waits until all iOS 27+ devices from the Restore batch clear `reboot_tracker` (with `POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS = 35.0` straggler timeout) before firing `restart` simultaneously. `_reboot_worker` retries up to 3 times (2s delay) on transient `lockdownd` / `error code -5` errors.
+- **2-Layer Readiness Gate & Reconnect Reuse**: `_sync_cards` records each device's post-reboot reconnect timestamp in `_reboot_reconnected_at` (cleared on disconnect or new restore). `_run_post_restore_ios27_reboot_batch` reuses `_reboot_reconnected_at` so already-awake devices skip redundant waiting, enforces a per-device `POST_RESTORE_IOS27_MIN_SETTLE_SECONDS = 15.0` USB settle floor, and verifies `installd` sees TikTok via `check_ios27_post_restore_ready` (`ideviceinstaller list`) with `POST_RESTORE_IOS27_APP_READY_MAX_WAIT_SECONDS = 35.0` fallback and `POST_RESTORE_IOS27_APP_CHECK_MIN_RETRY_SECONDS = 6.0` minimum retry protection.
+- **Simultaneous Execution & Lockdownd Retry**: `_run_post_restore_ios27_reboot_batch` waits until all iOS 27+ devices from the Restore batch clear `reboot_tracker` and pass the readiness gate (with `POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS = 35.0` straggler timeout) before firing `restart` simultaneously. `_reboot_worker` retries up to 3 times (2s delay) on transient `lockdownd` / `error code -5` errors.
 
 ## Device Storage Badge & Heavy-Device Clean (Updated 2026-12-11)
 - **Storage Readout**: `_build_info` queries `get_device_storage_usage` (`ideviceinfo -q com.apple.disk_usage`) once per connect/trust and renders `XX/YYGB` on `DeviceCard.lbl_storage`, highlighted red when `used_gb >= 36.0` (`STORAGE_WARN_USED_GB`) or `0 < free_gb < 15.0` (`STORAGE_WARN_FREE_GB`).
