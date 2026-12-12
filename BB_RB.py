@@ -32,7 +32,6 @@ from tiktool_core import (
     rollback_restore_info,
     normalize_url as core_normalize_url,
     redact_log,
-    repair_ipas_path,
     restore_star_rating,
     validate_backup,
 )
@@ -192,9 +191,7 @@ SETTINGS_FP = os.path.join(BASE_DIR, "settings.json")
 APPS_CONFIG_FP = os.path.join(BASE_DIR, "apps_config.json")
 LICENSE_FP = os.path.join(BASE_DIR, "license.json")
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
-IPAS_DIR = os.path.join(BASE_DIR, "ipas")
 os.makedirs(LOGS_DIR, exist_ok=True)
-os.makedirs(IPAS_DIR, exist_ok=True)
 
 MAX_CONCURRENCY = load_concurrency(APPS_CONFIG_FP, default=20)
 SEMAPHORE = threading.Semaphore(MAX_CONCURRENCY)
@@ -248,7 +245,6 @@ DEFAULT_SETTINGS = {
     "storeA": os.path.join(BASE_DIR, "backups_A"),
     "storeB": os.path.join(BASE_DIR, "backups_B"),
     "generalBackupDir": os.path.join(BASE_DIR, "backups"),
-    "ipasDir": IPAS_DIR,
     "removeTikTok": False,
     "removeTikTokLite": True,
     "removeTikTokPro": False,
@@ -267,7 +263,7 @@ DEFAULT_SETTINGS = {
     "hourlyRestoreDate": "",
     "hourlyRestoreCounts": {},
     "restoreDoneCount": 0,
-    "showBackupIpaTabs": True,             # Ẩn/hiện 2 tab Sao Lưu & Cài IPA (gọn giao diện khi chỉ dùng Restore)
+    "showBackupIpaTabs": True,             # Ẩn/hiện tab Sao Lưu (gọn giao diện khi chỉ dùng Restore)
 }
 
 def _ts(): return datetime.now().strftime("%H:%M:%S")
@@ -711,49 +707,6 @@ def uninstall_app_any(udid, bundle_ids, label_name, card, log_fn):
         card.push_step(f"Gỡ {label_name} {'thành công' if ok else 'bỏ qua'}")
     return ok
 
-def _extract_bundle_id_from_ipa(ipa_path):
-    """Trích xuất bundle ID từ file IPA (đọc Info.plist trong zip)."""
-    try:
-        import zipfile, plistlib
-        with zipfile.ZipFile(ipa_path, 'r') as z:
-            for name in z.namelist():
-                # Info.plist nằm ở Payload/AppName.app/Info.plist (depth = 3)
-                parts = name.split('/')
-                if len(parts) == 3 and parts[0] == 'Payload' and parts[2] == 'Info.plist':
-                    with z.open(name) as pf:
-                        plist = plistlib.load(pf)
-                        return plist.get('CFBundleIdentifier', '')
-    except Exception:
-        pass
-    return ''
-
-def install_ipa(udid, ipa_path, label_name, card, log_fn):
-    """Cài file .ipa vào thiết bị qua ideviceinstaller."""
-    if card:
-        card.set_pct(0)
-        card.push_step(f"{label_name}: Đang khởi tạo cài đặt...")
-    
-    def on_output(s, is_err=False):
-        log_fn(s, is_err=is_err)
-        if card:
-            if "copying" in s.lower():
-                m = re.search(r'(\d{1,3})\s*%', s)
-                suffix = f" ({m.group(1)}%)" if m else ""
-                card.push_step(f"{label_name}: Đang chép file...{suffix}")
-            elif "%" in s:
-                card.push_step(s)
-            elif "Installing" in s:
-                card.push_step(f"{label_name}: Đang cài đặt...")
-                
-    cmd = ["ideviceinstaller", "-u", udid, "install", ipa_path]
-    rc, _ = run_stream(cmd, on_line=on_output)
-    ok = (rc == 0)
-    if card:
-        if ok:
-            card.set_pct(100)
-        card.push_step(f"{label_name} {'thành công ✓' if ok else 'thất bại ✗'}")
-    return ok
-
 
 # ================== THANH TIẾN TRÌNH GRADIENT HIỆN ĐẠI ==================
 class GradientProgressBar(tk.Canvas):
@@ -993,29 +946,10 @@ class DeviceCard(tk.Frame):
         self.info = info
         self.app_ref = app_ref
         self.slot_num = 1
-        self.has_matched_ipa = False
-        self.matched_ipa_name = ""
-
-        # Kiểm tra ban đầu xem máy này đã có file IPA ký sẵn chưa
-        if self.app_ref and hasattr(self.app_ref, "_check_device_ipa_match"):
-            try:
-                has_m, fn_m = self.app_ref._check_device_ipa_match(self.udid)
-                if has_m:
-                    self.has_matched_ipa = True
-                    self.matched_ipa_name = fn_m or ""
-            except Exception:
-                pass
 
         is_trusted = info.get("trusted", True)
-        if not is_trusted:
-            border_col = COLOR_RED_ERR
-            border_thick = 1
-        elif self.has_matched_ipa:
-            border_col = "#10B981"
-            border_thick = 2
-        else:
-            border_col = "#374151"
-            border_thick = 1
+        border_col = COLOR_RED_ERR if not is_trusted else "#374151"
+        border_thick = 1
         
         super().__init__(master, bg=COLOR_CARD_BG, highlightbackground=border_col, highlightthickness=border_thick, bd=0)
 
@@ -1049,20 +983,9 @@ class DeviceCard(tk.Frame):
         self.lbl_ios.pack(side="left")
 
         # Slot Badge (Góc phải)
-        if self.has_matched_ipa:
-            slot_badge_fg = "#10B981"
-            slot_badge_bg = "#064E3B"
-            slot_badge_border = "#059669"
-            slot_badge_txt = "Slot -- [✔ IPA]"
-        else:
-            slot_badge_fg = COLOR_TEXT_MUTED
-            slot_badge_bg = COLOR_DISABLED
-            slot_badge_border = COLOR_BORDER_LIGHT
-            slot_badge_txt = ""
-
-        self.lbl_slot = tk.Label(top_row, text=slot_badge_txt, font=("Consolas", 8, "bold"),
-                                 fg=slot_badge_fg, bg=slot_badge_bg,
-                                 highlightbackground=slot_badge_border, highlightthickness=1,
+        self.lbl_slot = tk.Label(top_row, text="", font=("Consolas", 8, "bold"),
+                                 fg=COLOR_TEXT_MUTED, bg=COLOR_DISABLED,
+                                 highlightbackground=COLOR_BORDER_LIGHT, highlightthickness=1,
                                  padx=4, pady=0)
         self.lbl_slot.pack(side="right")
 
@@ -1086,26 +1009,6 @@ class DeviceCard(tk.Frame):
         lbl_sub = tk.Label(self, text=f"Model: {model_str} • ECID: {ecid_str}", font=("Consolas", 8), fg=COLOR_CYAN_ACCENT, bg=COLOR_CARD_BG, anchor="w")
         lbl_sub.pack(fill="x", padx=6, pady=(0, 1))
 
-        # Dòng 2b: UDID đầy đủ — bấm để copy vào clipboard (đổi màu nổi bật nếu khớp IPA)
-        udid_short = udid if len(udid) <= 25 else udid[:14] + "…" + udid[-8:]
-        if self.has_matched_ipa:
-            udid_init_txt = f"UDID: {udid_short}  ✔ CÓ IPA KÝ"
-            udid_init_fg = "#34D399"
-            udid_font = ("Consolas", 8, "bold")
-        else:
-            udid_init_txt = f"UDID: {udid_short}  (Chưa có IPA ký)"
-            udid_init_fg = "#94A3B8"
-            udid_font = ("Consolas", 8)
-
-        self.lbl_udid = tk.Label(self, text=udid_init_txt, font=udid_font, fg=udid_init_fg, bg=COLOR_CARD_BG, anchor="w", cursor="hand2")
-        self.lbl_udid.pack(fill="x", padx=6, pady=(0, 2))
-        def _copy_udid(e, u=udid):
-            self.clipboard_clear()
-            self.clipboard_append(u)
-            self.lbl_udid.config(text=f"✔ Đã copy UDID!", fg=COLOR_EMERALD_ACCENT)
-            self.after(1500, self._restore_udid_display)
-        self.lbl_udid.bind("<Button-1>", _copy_udid)
-
         # Dòng 3: Trạng thái bước hiện tại (Trái) & % Tiến độ (Phải)
         status_row = tk.Frame(self, bg=COLOR_CARD_BG)
         status_row.pack(fill="x", padx=6, pady=(1, 3))
@@ -1127,76 +1030,15 @@ class DeviceCard(tk.Frame):
         self.pb = GradientProgressBar(prog_f, height=8, trough_color=COLOR_INNER_DARK, color_start=COLOR_BLUE_MAIN, color_end=COLOR_CYAN_ACCENT)
         self.pb.pack(fill="x", expand=True)
 
-    def _restore_udid_display(self):
-        if not hasattr(self, "lbl_udid") or not self.lbl_udid.winfo_exists():
-            return
-        udid_short = self.udid if len(self.udid) <= 25 else self.udid[:14] + "…" + self.udid[-8:]
-        if getattr(self, "has_matched_ipa", False):
-            self.lbl_udid.config(text=f"UDID: {udid_short}  ✔ CÓ IPA KÝ", fg="#34D399", font=("Consolas", 8, "bold"))
-        else:
-            self.lbl_udid.config(text=f"UDID: {udid_short}  (Chưa có IPA ký)", fg="#94A3B8", font=("Consolas", 8))
-
-    def set_ipa_match(self, has_match, match_name=""):
-        self.has_matched_ipa = has_match
-        self.matched_ipa_name = match_name
-        is_trusted = self.info.get("trusted", True)
-
-        if not is_trusted:
-            self.configure(highlightbackground=COLOR_RED_ERR, highlightthickness=1)
-            return
-
-        udid_short = self.udid if len(self.udid) <= 25 else self.udid[:14] + "…" + self.udid[-8:]
-
-        if has_match:
-            # === KHỚP MÃ IPA: VIỀN XANH LỤC BẢO NỔI BẬT + BADGE XANH ===
-            self.configure(highlightbackground="#10B981", highlightthickness=2)
-            if hasattr(self, "lbl_slot") and self.lbl_slot.winfo_exists():
-                self.lbl_slot.config(
-                    text=f"Slot {self.slot_num:02d} [✔ IPA]",
-                    fg="#10B981",
-                    bg="#064E3B",
-                    highlightbackground="#059669"
-                )
-            if hasattr(self, "lbl_udid") and self.lbl_udid.winfo_exists():
-                self.lbl_udid.config(
-                    text=f"UDID: {udid_short}  ✔ CÓ IPA KÝ",
-                    fg="#34D399",
-                    font=("Consolas", 8, "bold")
-                )
-        else:
-            # === CHƯA CÓ IPA: MÀU XÁM TIÊU CHUẨN ===
-            self.configure(highlightbackground="#374151", highlightthickness=1)
-            if hasattr(self, "lbl_slot") and self.lbl_slot.winfo_exists():
-                self.lbl_slot.config(
-                    text=f"Slot {self.slot_num:02d}",
-                    fg=COLOR_TEXT_MUTED,
-                    bg=COLOR_DISABLED,
-                    highlightbackground=COLOR_BORDER_LIGHT
-                )
-            if hasattr(self, "lbl_udid") and self.lbl_udid.winfo_exists():
-                self.lbl_udid.config(
-                    text=f"UDID: {udid_short}  (Chưa có IPA ký)",
-                    fg="#94A3B8",
-                    font=("Consolas", 8)
-                )
-
     def set_slot(self, slot_num):
         self.slot_num = slot_num
         if hasattr(self, "lbl_slot") and self.lbl_slot.winfo_exists():
-            if getattr(self, "has_matched_ipa", False):
-                self.lbl_slot.config(
-                    text=f"Slot {slot_num:02d} [✔ IPA]",
-                    fg="#10B981",
-                    bg="#064E3B",
-                    highlightbackground="#059669"
-                )
-            else:
-                self.lbl_slot.config(
-                    text=f"Slot {slot_num:02d}",
-                    fg=COLOR_TEXT_MUTED,
-                    bg=COLOR_DISABLED,
-                    highlightbackground=COLOR_BORDER_LIGHT
-                )
+            self.lbl_slot.config(
+                text=f"Slot {slot_num:02d}",
+                fg=COLOR_TEXT_MUTED,
+                bg=COLOR_DISABLED,
+                highlightbackground=COLOR_BORDER_LIGHT,
+            )
 
     def _trigger_single_lang(self):
         if self.app_ref:
@@ -1235,10 +1077,7 @@ class DeviceCard(tk.Frame):
             step_txt = f"{Icons.WARNING}  BẤM TIN CẬY"
             step_fg = COLOR_RED_ERR
         else:
-            if getattr(self, "has_matched_ipa", False):
-                self.configure(highlightbackground="#10B981", highlightthickness=2)
-            else:
-                self.configure(highlightbackground="#374151", highlightthickness=1)
+            self.configure(highlightbackground="#374151", highlightthickness=1)
             if hasattr(self, "lbl_icon") and self.lbl_icon.winfo_exists():
                 self.lbl_icon.config(text=Icons.PHONE, fg=COLOR_CYAN_ACCENT)
             ios_ver = info.get('ios', '?')
@@ -1336,10 +1175,6 @@ class AstroBotCompanion(tk.Frame):
         "activate": ("#A78BFA", (
             "Đang kích hoạt và vượt màn hình Hello cho {count} máy...",
             "Đang đưa {count} máy qua Setup Assistant...",
-        )),
-        "install": ("#60A5FA", (
-            "Đang cài IPA cho {count} máy. Tiến độ: {progress}%",
-            "Đang nạp app cho {count} máy. Hoàn tất {progress}%.",
         )),
         "celebrate": ("#FACC15", (
             "Tuyệt vời! Đã xong trọn vẹn cả đợt, cắm mẻ mới nào!",
@@ -1696,7 +1531,7 @@ class App(tk.Tk):
         self.var_active_store = tk.StringVar(value="A")  # Kho nguồn: A hoặc B
         self.var_custom_webclip_link = tk.StringVar(value=DEFAULT_SETTINGS["customWebclipLink"])
         self.var_custom_webclip_link2 = tk.StringVar(value=DEFAULT_SETTINGS["customWebclipLink2"])
-        self.var_show_extra_tabs = tk.BooleanVar(value=DEFAULT_SETTINGS["showBackupIpaTabs"])  # Ẩn/hiện tab Sao Lưu & Cài IPA
+        self.var_show_extra_tabs = tk.BooleanVar(value=DEFAULT_SETTINGS["showBackupIpaTabs"])  # Ẩn/hiện tab Sao Lưu
 
         # Theo dõi các tiến trình đang thực hiện để cảnh báo khi tắt app
         self.active_restores = set()
@@ -1811,7 +1646,7 @@ class App(tk.Tk):
         flow_badge = tk.Frame(row1, bg=COLOR_SUB_BG, highlightbackground=COLOR_BORDER_LIGHT, highlightthickness=1)
         flow_badge.pack(side="right")
 
-        # Nút bật/tắt hiển thị Tab Sao Lưu & Cài IPA (thu gọn giao diện khi chỉ dùng Restore)
+        # Nút bật/tắt hiển thị Tab Sao Lưu (thu gọn giao diện khi chỉ dùng Restore)
         self.btn_toggle_extra_tabs = tk.Button(
             row1,
             text=f"{Icons.GEAR}  Tab phụ: Hiện",
@@ -1936,6 +1771,122 @@ class App(tk.Tk):
         )
         btn_ttpro_appstore.pack(side="left", padx=(5, 0), ipady=2, ipadx=6)
 
+        # --- HÀNG 3: THANH TIỆN ÍCH THIẾT BỊ & HỆ THỐNG iOS ---
+        self.frame_utils_bar = tk.Frame(top_card, bg=COLOR_PANEL_BG)
+        self.frame_utils_bar.pack(fill="x", padx=8, pady=(0, 4))
+
+        self.btn_util_reboot = tk.Button(
+            self.frame_utils_bar,
+            text=f"{Icons.REFRESH}  Khởi Động Lại",
+            font=("Segoe UI", 8, "bold"),
+            bg=COLOR_BTN_ELEVATED,
+            activebackground=COLOR_WHITE_BORDER,
+            fg=COLOR_CYAN_ACCENT,
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            highlightbackground=COLOR_BORDER_LIGHT,
+            highlightthickness=1,
+            command=self.batch_reboot_all,
+        )
+        self.btn_util_reboot.pack(side="left", padx=(0, 4), ipady=1, ipadx=6)
+
+        self.btn_util_shutdown = tk.Button(
+            self.frame_utils_bar,
+            text=f"{Icons.POWER}  Tắt Nguồn",
+            font=("Segoe UI", 8, "bold"),
+            bg=COLOR_BTN_ELEVATED,
+            activebackground=COLOR_WHITE_BORDER,
+            fg="#9CA3AF",
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            highlightbackground=COLOR_BORDER_LIGHT,
+            highlightthickness=1,
+            command=self.batch_shutdown_all,
+        )
+        self.btn_util_shutdown.pack(side="left", padx=(0, 4), ipady=1, ipadx=6)
+
+        self.btn_util_erase = tk.Button(
+            self.frame_utils_bar,
+            text=f"{Icons.ERASE}  Xoá Tất Cả D.2",
+            font=("Segoe UI", 8, "bold"),
+            bg=COLOR_BTN_ELEVATED,
+            activebackground=COLOR_WHITE_BORDER,
+            fg=COLOR_RED_ERR,
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            highlightbackground=COLOR_BORDER_LIGHT,
+            highlightthickness=1,
+            command=self.batch_erase_all,
+        )
+        self.btn_util_erase.pack(side="left", padx=(0, 4), ipady=1, ipadx=6)
+
+        self.btn_util_devmode = tk.Button(
+            self.frame_utils_bar,
+            text=f"{Icons.DEV}  Dev Mode",
+            font=("Segoe UI", 8, "bold"),
+            bg=COLOR_BTN_ELEVATED,
+            activebackground=COLOR_WHITE_BORDER,
+            fg=COLOR_CYAN_ACCENT,
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            highlightbackground=COLOR_BORDER_LIGHT,
+            highlightthickness=1,
+            command=self.batch_enable_devmode_all,
+        )
+        self.btn_util_devmode.pack(side="right", padx=(4, 0), ipady=1, ipadx=6)
+
+        self.btn_util_clear_crashlog = tk.Button(
+            self.frame_utils_bar,
+            text=f"{Icons.TRASH}  Xóa Crash Log",
+            font=("Segoe UI", 8, "bold"),
+            bg=COLOR_BTN_ELEVATED,
+            activebackground=COLOR_WHITE_BORDER,
+            fg="#9CA3AF",
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            highlightbackground=COLOR_BORDER_LIGHT,
+            highlightthickness=1,
+            command=self.batch_clear_crashlogs_all,
+        )
+        self.btn_util_clear_crashlog.pack(side="right", padx=(4, 0), ipady=1, ipadx=6)
+
+        self.btn_util_unblock_update = tk.Button(
+            self.frame_utils_bar,
+            text=f"{Icons.CHECK}  Gỡ Chặn Update",
+            font=("Segoe UI", 8, "bold"),
+            bg=COLOR_BTN_ELEVATED,
+            activebackground=COLOR_WHITE_BORDER,
+            fg="#34D399",
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            highlightbackground=COLOR_BORDER_LIGHT,
+            highlightthickness=1,
+            command=self.batch_unblock_update_all,
+        )
+        self.btn_util_unblock_update.pack(side="right", padx=(4, 0), ipady=1, ipadx=6)
+
+        self.btn_util_block_update = tk.Button(
+            self.frame_utils_bar,
+            text=f"{Icons.CANCEL}  Chặn Update iOS",
+            font=("Segoe UI", 8, "bold"),
+            bg=COLOR_BTN_ELEVATED,
+            activebackground=COLOR_WHITE_BORDER,
+            fg="#F59E0B",
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            highlightbackground=COLOR_BORDER_LIGHT,
+            highlightthickness=1,
+            command=self.batch_block_update_all,
+        )
+        self.btn_util_block_update.pack(side="right", padx=(4, 0), ipady=1, ipadx=6)
+
         # 2. KHUNG CHUYỂN TAB & CẤU HÌNH (RESTORE & BACKUP) - NỀN NỔI BẬT NÂNG CAO
         self.frame_tab_section = tk.Frame(self, bg=COLOR_KHO_BG, highlightbackground=COLOR_KHO_BORDER, highlightthickness=1)
         self.frame_tab_section.pack(fill="x", padx=10, pady=(1, 2))
@@ -1948,10 +1899,7 @@ class App(tk.Tk):
         self.btn_tab_restore.pack(side="left", padx=(0, 3), ipady=3, expand=True, fill="x")
 
         self.btn_tab_backup = tk.Button(self.frame_tab_control, text=f"{Icons.SAVE}  SAO LƯU (BACKUP)", font=("Segoe UI", 9, "bold"), bg=COLOR_DISABLED, fg=COLOR_TEXT_MUTED, relief="flat", bd=0, command=self._switch_to_backup, cursor="hand2")
-        self.btn_tab_backup.pack(side="left", padx=(0, 3), ipady=3, expand=True, fill="x")
-
-        self.btn_tab_ipa = tk.Button(self.frame_tab_control, text=f"{Icons.PACKAGE}  CÀI IPA", font=("Segoe UI", 9, "bold"), bg=COLOR_DISABLED, fg=COLOR_TEXT_MUTED, relief="flat", bd=0, command=self._switch_to_ipa, cursor="hand2")
-        self.btn_tab_ipa.pack(side="left", ipady=3, expand=True, fill="x")
+        self.btn_tab_backup.pack(side="left", ipady=3, expand=True, fill="x")
 
         # Nội dung panel bên trong
         self.panel_content = tk.Frame(self.frame_tab_section, bg=COLOR_KHO_BG)
@@ -1959,11 +1907,9 @@ class App(tk.Tk):
 
         self.frame_restore_panel = tk.Frame(self.panel_content, bg=COLOR_KHO_BG)
         self.frame_backup_panel = tk.Frame(self.panel_content, bg=COLOR_KHO_BG)
-        self.frame_ipa_panel = tk.Frame(self.panel_content, bg=COLOR_KHO_BG)
 
         self._setup_restore_panel()
         self._setup_backup_panel()
-        self._setup_ipa_panel()
         self._switch_to_restore()
 
         # 3. CONTAINER GIỮA (LƯỚI THIẾT BỊ KẾT NỐI / BẢNG PHÂN BỔ)
@@ -4711,479 +4657,6 @@ class App(tk.Tk):
         # Quét số lượng backup ban đầu
         self.after(500, self._on_store_switch)
 
-    # ---------------- BẢNG CÀI IPA ----------------
-    def _setup_ipa_panel(self):
-        f = self.frame_ipa_panel
-        f.columnconfigure(0, weight=1)
-
-        # --- Hàng 1: Đường dẫn thư mục IPA ---
-        row_dir = tk.Frame(f, bg=COLOR_KHO_BG)
-        row_dir.pack(fill="x", padx=2, pady=(3, 1))
-        row_dir.columnconfigure(1, weight=1)
-
-        tk.Label(row_dir, text=f"{Icons.FOLDER} THƯ MỤC IPA:", font=("Segoe UI", 8, "bold"),
-                 fg=COLOR_TEXT_MUTED, bg=COLOR_KHO_BG).grid(row=0, column=0, sticky="w", padx=(2, 4))
-
-        self.lbl_ipa_dir = tk.Label(row_dir, text=IPAS_DIR,
-                                    font=("Segoe UI", 8), fg="#000000", bg="#FFFFFF",
-                                    anchor="w", cursor="hand2", relief="flat")
-        self.lbl_ipa_dir.grid(row=0, column=1, sticky="ew", padx=(0, 4))
-        self.lbl_ipa_dir.bind("<Button-1>", lambda e: self._browse_ipa_dir())
-
-        btn_browse_ipa = tk.Button(row_dir, text="Chọn",
-                                   font=("Segoe UI", 8, "bold"), fg=COLOR_TEXT_WHITE,
-                                   bg=COLOR_BTN_ELEVATED, activebackground=COLOR_BORDER_MD,
-                                   relief="flat", bd=0, cursor="hand2",
-                                   command=self._browse_ipa_dir)
-        btn_browse_ipa.grid(row=0, column=2, padx=(0, 2))
-
-        btn_refresh_ipa = tk.Button(row_dir, text=f"{Icons.REFRESH}",
-                                    font=(FONT_MDL2, 9), fg=COLOR_CYAN_ACCENT,
-                                    bg=COLOR_KHO_BG, activebackground=COLOR_KHO_BG,
-                                    relief="flat", bd=0, cursor="hand2",
-                                    command=self._refresh_ipa_list)
-        btn_refresh_ipa.grid(row=0, column=3, padx=(0, 4))
-
-        # --- Hàng 2: Danh sách file IPA ---
-        row_list = tk.Frame(f, bg=COLOR_KHO_BG)
-        row_list.pack(fill="x", padx=2, pady=(1, 0))
-
-        self._ipa_vars = {}      # {filename: BooleanVar}
-        self._ipa_frame_list = tk.Frame(row_list, bg=COLOR_KHO_INNER,
-                                        highlightbackground=COLOR_BORDER_LIGHT,
-                                        highlightthickness=1)
-        self._ipa_frame_list.pack(fill="x", pady=(0, 2))
-
-        # placeholder — được thay thế bởi _refresh_ipa_list()
-        self._ipa_no_file_lbl = tk.Label(self._ipa_frame_list,
-                                          text="  Chưa có file .ipa trong thư mục. Thêm file rồi bấm 🔄",
-                                          font=("Segoe UI", 8, "italic"), fg=COLOR_TEXT_DIM,
-                                          bg=COLOR_KHO_INNER, anchor="w")
-        self._ipa_no_file_lbl.pack(fill="x", padx=4, pady=4)
-
-        # --- Hàng 3: Tùy chọn + Chặn/Gỡ Chặn Update (gộp 1 hàng) ---
-        row_opts = tk.Frame(f, bg=COLOR_KHO_BG)
-        row_opts.pack(fill="x", padx=2, pady=(0, 1))
-
-        self.var_ipa_uninstall_first = tk.BooleanVar(value=True)
-        chk_uninst = tk.Checkbutton(
-            row_opts,
-            text="Gỡ app cũ trước khi cài",
-            font=("Segoe UI", 8, "bold"),
-            fg=COLOR_TEXT_MAIN, bg=COLOR_KHO_BG,
-            selectcolor=COLOR_KHO_INNER,
-            activebackground=COLOR_KHO_BG, activeforeground=COLOR_TEXT_WHITE,
-            variable=self.var_ipa_uninstall_first
-        )
-        chk_uninst.pack(side="left", padx=(6, 8))
-
-        btn_reboot = tk.Button(
-            row_opts,
-            text=f"{Icons.REFRESH}  Khởi Động Lại",
-            font=("Segoe UI", 8, "bold"),
-            bg=COLOR_BTN_ELEVATED,
-            activebackground=COLOR_WHITE_BORDER,
-            fg=COLOR_CYAN_ACCENT,
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            highlightbackground=COLOR_BORDER_LIGHT,
-            highlightthickness=1,
-            command=self.batch_reboot_all
-        )
-        btn_reboot.pack(side="left", padx=3, ipady=1, ipadx=5)
-
-        btn_shutdown = tk.Button(
-            row_opts,
-            text=f"{Icons.POWER}  Tắt Nguồn",
-            font=("Segoe UI", 8, "bold"),
-            bg=COLOR_BTN_ELEVATED,
-            activebackground=COLOR_WHITE_BORDER,
-            fg="#9CA3AF",
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            highlightbackground=COLOR_BORDER_LIGHT,
-            highlightthickness=1,
-            command=self.batch_shutdown_all
-        )
-        btn_shutdown.pack(side="left", padx=3, ipady=1, ipadx=5)
-
-        btn_erase = tk.Button(
-            row_opts,
-            text=f"{Icons.ERASE}  Xoá Tất Cả D.2",
-            font=("Segoe UI", 8, "bold"),
-            bg=COLOR_BTN_ELEVATED,
-            activebackground=COLOR_WHITE_BORDER,
-            fg=COLOR_RED_ERR,
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            highlightbackground=COLOR_BORDER_LIGHT,
-            highlightthickness=1,
-            command=self.batch_erase_all
-        )
-        btn_erase.pack(side="left", padx=3, ipady=1, ipadx=5)
-
-        btn_ipa_devmode = tk.Button(
-            row_opts,
-            text=f"{Icons.DEV}  Dev Mode",
-            font=("Segoe UI", 8, "bold"),
-            bg=COLOR_BTN_ELEVATED,
-            activebackground=COLOR_WHITE_BORDER,
-            fg=COLOR_CYAN_ACCENT,
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            highlightbackground=COLOR_BORDER_LIGHT,
-            highlightthickness=1,
-            command=self.batch_enable_devmode_all
-        )
-        btn_ipa_devmode.pack(side="right", padx=4, ipady=1, ipadx=5)
-
-        btn_clear_crashlog = tk.Button(
-            row_opts,
-            text=f"{Icons.TRASH}  Xóa Crash Log",
-            font=("Segoe UI", 8, "bold"),
-            bg=COLOR_BTN_ELEVATED,
-            activebackground=COLOR_WHITE_BORDER,
-            fg="#9CA3AF",
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            highlightbackground=COLOR_BORDER_LIGHT,
-            highlightthickness=1,
-            command=self.batch_clear_crashlogs_all
-        )
-        btn_clear_crashlog.pack(side="right", padx=4, ipady=1, ipadx=5)
-
-        btn_unblock_update = tk.Button(
-            row_opts,
-            text=f"{Icons.CHECK}  Gỡ Chặn Update",
-            font=("Segoe UI", 8, "bold"),
-            bg=COLOR_BTN_ELEVATED,
-            activebackground=COLOR_WHITE_BORDER,
-            fg="#34D399",
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            highlightbackground=COLOR_BORDER_LIGHT,
-            highlightthickness=1,
-            command=self.batch_unblock_update_all
-        )
-        btn_unblock_update.pack(side="right", padx=4, ipady=1, ipadx=5)
-
-        btn_block_update = tk.Button(
-            row_opts,
-            text=f"{Icons.CANCEL}  Chặn Update iOS",
-            font=("Segoe UI", 8, "bold"),
-            bg=COLOR_BTN_ELEVATED,
-            activebackground=COLOR_WHITE_BORDER,
-            fg="#F59E0B",
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            highlightbackground=COLOR_BORDER_LIGHT,
-            highlightthickness=1,
-            command=self.batch_block_update_all
-        )
-        btn_block_update.pack(side="right", padx=4, ipady=1, ipadx=5)
-
-        # --- Hàng 4: Nút cài (hàng riêng fill="x") ---
-        self.btn_install_ipa = GradientButton(
-            f,
-            text=f"{Icons.PACKAGE}  CÀI IPA HÀNG LOẠT (ALL)",
-            height=38,
-            radius=6,
-            stops=[(0.0, "#6D28D9"), (0.5, "#7C3AED"), (1.0, "#5B21B6")],
-            hover_stops=[(0.0, "#7C3AED"), (0.5, "#8B5CF6"), (1.0, "#6D28D9")],
-            border_color="#A78BFA",
-            font=("Segoe UI", 10, "bold"),
-            command=self.start_install_ipa_all
-        )
-        self.btn_install_ipa.pack(fill="x", padx=2, pady=(1, 2))
-
-    def _browse_ipa_dir(self):
-        p = filedialog.askdirectory(initialdir=self.lbl_ipa_dir.cget("text") or IPAS_DIR)
-        if p:
-            self.lbl_ipa_dir.config(text=p)
-            self._save_settings_from_ui()
-            self._refresh_ipa_list()
-
-    def _get_available_signed_ipas(self):
-        """Lấy danh sách các file IPA đã ký trong thư mục IPA."""
-        ipa_dir = self.lbl_ipa_dir.cget("text").strip() if hasattr(self, "lbl_ipa_dir") else IPAS_DIR
-        if not os.path.isdir(ipa_dir):
-            return []
-        try:
-            return [
-                fn for fn in os.listdir(ipa_dir)
-                if fn.lower().endswith(".ipa")
-                and "und3fined" not in fn.lower()
-                and "unsigned" not in fn.lower()
-            ]
-        except Exception:
-            return []
-
-    def _check_device_ipa_match(self, udid):
-        """Kiểm tra xem máy có UDID này có file IPA đã ký tương ứng hay không."""
-        signed_files = self._get_available_signed_ipas()
-        udid_clean = udid.lower().replace("-", "")
-        for fn in signed_files:
-            fn_lower = fn.lower()
-            fn_clean = fn_lower.replace("-", "")
-            if udid.lower() in fn_lower or udid_clean in fn_clean:
-                return True, fn
-        return False, None
-
-    def _update_all_cards_ipa_status(self):
-        """Cập nhật màu sắc viền và nhãn UDID phân biệt cho toàn bộ thẻ máy theo tình trạng khớp file IPA."""
-        if not hasattr(self, "rows"):
-            return
-        for udid, card in list(self.rows.items()):
-            try:
-                has_match, fn = self._check_device_ipa_match(udid)
-                card.set_ipa_match(has_match, fn or "")
-            except Exception:
-                pass
-
-    def _refresh_ipa_list(self):
-        """Quét thư mục IPA, đối chiếu mã UDID với từng máy đang cắm và rebuild danh sách checkbox."""
-        ipa_dir = self.lbl_ipa_dir.cget("text").strip()
-        for w in self._ipa_frame_list.winfo_children():
-            w.destroy()
-        self._ipa_vars.clear()
-
-        try:
-            files = sorted(
-                [fn for fn in os.listdir(ipa_dir) if fn.lower().endswith(".ipa")]
-            )
-        except Exception:
-            files = []
-
-        if not files:
-            lbl = tk.Label(self._ipa_frame_list,
-                           text="  Chưa có file .ipa trong thư mục. Thêm file rồi bấm 🔄",
-                           font=("Segoe UI", 8, "italic"), fg=COLOR_TEXT_DIM,
-                           bg=COLOR_KHO_INNER, anchor="w")
-            lbl.pack(fill="x", padx=4, pady=4)
-            self._update_all_cards_ipa_status()
-            return
-
-        # Lấy danh sách máy đang cắm để đối soát mã UDID khớp với file IPA
-        dev_slots = {}
-        if hasattr(self, "rows"):
-            for idx, (u, c) in enumerate(list(self.rows.items()), 1):
-                slot_no = getattr(c, "slot_num", idx)
-                dev_slots[u.lower()] = (slot_no, u)
-
-        # Chuẩn bị dữ liệu và tìm slot khớp cho từng file
-        file_items = []
-        matched_cnt = 0
-        unsigned_cnt = 0
-        for fn in files:
-            full_path = os.path.join(ipa_dir, fn)
-            try:
-                size_mb = os.path.getsize(full_path) / (1024 * 1024)
-            except Exception:
-                size_mb = 0.0
-            is_unsigned = "und3fined" in fn.lower() or "unsigned" in fn.lower()
-            matched_slot = None
-            if not is_unsigned:
-                fn_lower = fn.lower()
-                fn_clean = fn_lower.replace("-", "")
-                for u_lower, (slot_no, orig_u) in dev_slots.items():
-                    u_clean = u_lower.replace("-", "")
-                    if u_lower in fn_lower or u_clean in fn_clean:
-                        matched_slot = slot_no
-                        break
-            if is_unsigned:
-                unsigned_cnt += 1
-            elif matched_slot is not None:
-                matched_cnt += 1
-
-            file_items.append({
-                "fn": fn,
-                "size_mb": size_mb,
-                "is_unsigned": is_unsigned,
-                "matched_slot": matched_slot
-            })
-
-        # Sắp xếp danh sách thông minh:
-        # 1. Các file khớp máy xếp trước theo số thứ tự Slot (Slot 01 -> Slot 10...)
-        # 2. Các file đã ký nhưng chưa cắm máy
-        # 3. Các file chưa ký (unsigned/undefined) xếp cuối cùng
-        def _sort_key(item):
-            if item["matched_slot"] is not None:
-                return (0, item["matched_slot"], item["fn"])
-            if not item["is_unsigned"]:
-                return (1, 9999, item["fn"])
-            return (2, 9999, item["fn"])
-
-        file_items.sort(key=_sort_key)
-
-        # Header select-all & tóm tắt thống kê
-        hdr = tk.Frame(self._ipa_frame_list, bg=COLOR_KHO_INNER)
-        hdr.pack(fill="x", padx=6, pady=(4, 2))
-        self._var_ipa_all = tk.BooleanVar(value=True)
-
-        def _toggle_all():
-            v = self._var_ipa_all.get()
-            for bv in self._ipa_vars.values():
-                bv.set(v)
-
-        def _on_sub_check(*args):
-            if not self._ipa_vars:
-                return
-            all_on = all(bv.get() for bv in self._ipa_vars.values())
-            self._var_ipa_all.set(all_on)
-
-        # Checkbox chọn tất cả
-        chk_all = tk.Checkbutton(
-            hdr,
-            text=f" Chọn tất cả ({len(file_items)} file IPA)",
-            font=("Segoe UI", 8, "bold"),
-            fg=COLOR_TEXT_WHITE, bg=COLOR_KHO_INNER,
-            selectcolor=COLOR_BTN_ELEVATED,
-            activebackground=COLOR_KHO_INNER, activeforeground=COLOR_TEXT_WHITE,
-            variable=self._var_ipa_all, command=_toggle_all
-        )
-        chk_all.pack(side="left")
-
-        # Badges tóm tắt bên phải header
-        if unsigned_cnt > 0:
-            badge_uns = tk.Label(
-                hdr,
-                text=f"⚠ {unsigned_cnt} chưa ký",
-                font=("Segoe UI", 7, "bold"),
-                fg="#FCA5A5", bg="#451A1A",
-                padx=6, pady=1
-            )
-            badge_uns.pack(side="right", padx=(3, 2))
-
-        if matched_cnt > 0:
-            badge_mat = tk.Label(
-                hdr,
-                text=f"✔ {matched_cnt} khớp máy",
-                font=("Segoe UI", 7, "bold"),
-                fg="#34D399", bg="#064E3B",
-                padx=6, pady=1
-            )
-            badge_mat.pack(side="right", padx=(3, 2))
-
-        sep = tk.Frame(self._ipa_frame_list, bg=COLOR_BORDER_LIGHT, height=1)
-        sep.pack(fill="x", padx=6, pady=(2, 4))
-
-        # Lưới hiển thị 3 cột (Grid 3 items/hàng)
-        grid_frame = tk.Frame(self._ipa_frame_list, bg=COLOR_KHO_INNER)
-        grid_frame.pack(fill="x", padx=4, pady=(0, 4))
-        for c in range(3):
-            grid_frame.columnconfigure(c, weight=1, uniform="ipa_col")
-
-        for idx, item in enumerate(file_items):
-            fn = item["fn"]
-            size_mb = item["size_mb"]
-            is_unsigned = item["is_unsigned"]
-            matched_slot = item["matched_slot"]
-
-            bv = tk.BooleanVar(value=not is_unsigned)
-            bv.trace_add("write", _on_sub_check)
-            self._ipa_vars[fn] = bv
-
-            r = idx // 3
-            c = idx % 3
-
-            # Màu sắc phân cấp cho từng thẻ IPA
-            if is_unsigned:
-                card_bg = "#231B1E"
-                border_color = "#7F1D1D"
-                icon_color = COLOR_TEXT_DIM
-                text_color = COLOR_TEXT_DIM
-                badge_text = "Chưa Ký"
-                badge_fg = "#EF4444"
-                badge_bg = "#451A1A"
-            elif matched_slot is not None:
-                card_bg = "#162320"
-                border_color = "#059669"
-                icon_color = "#10B981"
-                text_color = "#FFFFFF"
-                badge_text = f"✔ Slot {matched_slot:02d}"
-                badge_fg = "#10B981"
-                badge_bg = "#064E3B"
-            else:
-                card_bg = COLOR_KHO_INNER
-                border_color = COLOR_BORDER_LIGHT
-                icon_color = "#A78BFA"
-                text_color = COLOR_TEXT_MAIN
-                badge_text = "Chưa cắm"
-                badge_fg = "#94A3B8"
-                badge_bg = "#1E2229"
-
-            cell = tk.Frame(grid_frame, bg=card_bg,
-                            highlightbackground=border_color,
-                            highlightthickness=1, bd=0)
-            cell.grid(row=r, column=c, padx=3, pady=2, sticky="ew")
-
-            # Checkbox
-            chk = tk.Checkbutton(
-                cell, variable=bv,
-                bg=card_bg, selectcolor=COLOR_BTN_ELEVATED,
-                activebackground=card_bg,
-                relief="flat", bd=0
-            )
-            chk.pack(side="left", padx=(3, 0))
-
-            # Icon package
-            ico = tk.Label(cell, text=f"{Icons.PACKAGE}", font=(FONT_MDL2, 8),
-                           fg=icon_color, bg=card_bg)
-            ico.pack(side="left", padx=(1, 3))
-
-            # Badge trạng thái bên phải
-            badge = tk.Label(
-                cell,
-                text=badge_text,
-                font=("Segoe UI", 7, "bold" if matched_slot is not None else "normal"),
-                fg=badge_fg, bg=badge_bg,
-                padx=4, pady=1
-            )
-            badge.pack(side="right", padx=(2, 4), pady=2)
-
-            # Dung lượng file
-            lbl_sz = tk.Label(
-                cell,
-                text=f"{size_mb:.0f}M" if size_mb >= 100 else f"{size_mb:.1f}M",
-                font=("Segoe UI", 7),
-                fg=COLOR_TEXT_MUTED, bg=card_bg
-            )
-            lbl_sz.pack(side="right", padx=(2, 2))
-
-            # Tên file rút gọn thông minh
-            if len(fn) <= 34:
-                name_disp = fn
-            else:
-                name_disp = fn[:31] + "..."
-
-            lbl_name = tk.Label(
-                cell,
-                text=name_disp,
-                font=("Segoe UI", 8, "bold" if matched_slot is not None else "normal"),
-                fg=text_color, bg=card_bg,
-                anchor="w"
-            )
-            lbl_name.pack(side="left", fill="x", expand=True, padx=(0, 2))
-
-            # Nhấp vào bất kỳ đâu trên thẻ để chọn/bỏ chọn
-            def _make_toggle(v=bv):
-                return lambda e: v.set(not v.get())
-
-            toggle_cmd = _make_toggle(bv)
-            for w in (cell, lbl_name, lbl_sz, badge, ico):
-                w.bind("<Button-1>", toggle_cmd)
-                w.config(cursor="hand2")
-
-        # Đồng bộ màu sắc cho toàn bộ thẻ thiết bị bên dưới
-        self._update_all_cards_ipa_status()
-
     # ---------------- BẢNG CẤU HÌNH BACKUP ----------------
     def _setup_backup_panel(self):
         f = self.frame_backup_panel
@@ -5260,36 +4733,21 @@ class App(tk.Tk):
         self.current_mode = "RESTORE"
         self.btn_tab_restore.config(bg=COLOR_BLUE_MAIN, fg="#FFFFFF")
         self.btn_tab_backup.config(bg=COLOR_DISABLED, fg=COLOR_TEXT_MUTED)
-        self.btn_tab_ipa.config(bg=COLOR_DISABLED, fg=COLOR_TEXT_MUTED)
 
         self.frame_backup_panel.pack_forget()
-        self.frame_ipa_panel.pack_forget()
         self.frame_restore_panel.pack(fill="x")
 
     def _switch_to_backup(self):
         self.current_mode = "BACKUP"
         self.btn_tab_backup.config(bg=COLOR_BLUE_MAIN, fg="#FFFFFF")
         self.btn_tab_restore.config(bg=COLOR_DISABLED, fg=COLOR_TEXT_MUTED)
-        self.btn_tab_ipa.config(bg=COLOR_DISABLED, fg=COLOR_TEXT_MUTED)
 
         self.frame_restore_panel.pack_forget()
-        self.frame_ipa_panel.pack_forget()
         self.frame_backup_panel.pack(fill="x")
 
-    def _switch_to_ipa(self):
-        self.current_mode = "IPA"
-        self.btn_tab_ipa.config(bg="#7C3AED", fg="#FFFFFF")
-        self.btn_tab_restore.config(bg=COLOR_DISABLED, fg=COLOR_TEXT_MUTED)
-        self.btn_tab_backup.config(bg=COLOR_DISABLED, fg=COLOR_TEXT_MUTED)
-
-        self.frame_restore_panel.pack_forget()
-        self.frame_backup_panel.pack_forget()
-        self.frame_ipa_panel.pack(fill="x")
-        self._refresh_ipa_list()
-
-    # ---------------- ẨN/HIỆN TAB PHỤ (SAO LƯU & CÀI IPA) ----------------
+    # ---------------- ẨN/HIỆN TAB PHỤ (SAO LƯU) ----------------
     def _toggle_extra_tabs(self):
-        """Bật/tắt hiển thị 2 tab Sao Lưu & Cài IPA để thu gọn giao diện khi chỉ dùng Restore."""
+        """Bật/tắt hiển thị tab Sao Lưu để thu gọn giao diện khi chỉ dùng Restore."""
         self.var_show_extra_tabs.set(not self.var_show_extra_tabs.get())
         self._apply_extra_tabs_visibility()
         self._save_settings_from_ui()
@@ -5297,15 +4755,13 @@ class App(tk.Tk):
     def _apply_extra_tabs_visibility(self):
         visible = self.var_show_extra_tabs.get()
         if visible:
-            self.btn_tab_backup.pack(side="left", padx=(0, 3), ipady=3, expand=True, fill="x")
-            self.btn_tab_ipa.pack(side="left", ipady=3, expand=True, fill="x")
+            self.btn_tab_backup.pack(side="left", ipady=3, expand=True, fill="x")
             self.btn_toggle_extra_tabs.config(text=f"{Icons.GEAR}  Tab phụ: Hiện", bg=COLOR_BTN_ELEVATED, fg=COLOR_TEXT_MAIN)
         else:
             self.btn_tab_backup.pack_forget()
-            self.btn_tab_ipa.pack_forget()
             self.btn_toggle_extra_tabs.config(text=f"{Icons.GEAR}  Tab phụ: Ẩn", bg=COLOR_SUB_BG, fg=COLOR_CYAN_ACCENT)
             # Nếu đang đứng ở tab bị ẩn thì tự động quay về Restore
-            if self.current_mode in ("BACKUP", "IPA"):
+            if self.current_mode == "BACKUP":
                 self._switch_to_restore()
 
     # ---------------- LOAD SETTINGS KHỞI ĐỘNG ----------------
@@ -5316,10 +4772,9 @@ class App(tk.Tk):
             if os.path.exists(SETTINGS_FP):
                 with open(SETTINGS_FP, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                repaired = repair_ipas_path(data, BASE_DIR)
                 unsafe_key = "patchBackupLang" + "BeforeRestore"
                 removed_unsafe_setting = data.pop(unsafe_key, None) is not None
-                if repaired or removed_unsafe_setting:
+                if removed_unsafe_setting:
                     _write_json_atomic(SETTINGS_FP, data)
                 self.last_json_mtime = os.path.getmtime(SETTINGS_FP)
                 self._apply_settings_to_ui(data)
@@ -5350,10 +4805,6 @@ class App(tk.Tk):
             if "storeA" in data and self.lbl_path_a.cget("text") != data["storeA"]: self.lbl_path_a.config(text=data["storeA"])
             if "storeB" in data and self.lbl_path_b.cget("text") != data["storeB"]: self.lbl_path_b.config(text=data["storeB"])
             if "generalBackupDir" in data and self.lbl_path_gen.cget("text") != data["generalBackupDir"]: self.lbl_path_gen.config(text=data["generalBackupDir"])
-            if "ipasDir" in data and data["ipasDir"] and hasattr(self, "lbl_ipa_dir") and self.lbl_ipa_dir.cget("text") != data["ipasDir"]:
-                self.lbl_ipa_dir.config(text=data["ipasDir"])
-                if getattr(self, "current_mode", "") == "IPA":
-                    self._refresh_ipa_list()
             if "removeTikTok" in data: self.var_tik.set(bool(data["removeTikTok"]))
             if "removeTikTokLite" in data: self.var_lite.set(bool(data["removeTikTokLite"]))
             if "removeTikTokPro" in data: self.var_pro.set(bool(data["removeTikTokPro"]))
@@ -5431,9 +4882,7 @@ class App(tk.Tk):
             data["storeA"] = self.lbl_path_a.cget("text").strip()
             data["storeB"] = self.lbl_path_b.cget("text").strip()
             data["generalBackupDir"] = self.lbl_path_gen.cget("text").strip()
-            if hasattr(self, "lbl_ipa_dir"):
-                data["ipasDir"] = self.lbl_ipa_dir.cget("text").strip()
-            repair_ipas_path(data, BASE_DIR)
+            data.pop("ipasDir", None)
             data["removeTikTok"] = self.var_tik.get()
             data["removeTikTokLite"] = self.var_lite.get()
             data["removeTikTokPro"] = self.var_pro.get()
@@ -5509,8 +4958,6 @@ class App(tk.Tk):
             return "erase"
         if "restore" in kinds:
             return "restore"
-        if "install_ipa" in kinds:
-            return "install"
         if kinds.intersection(("block_update", "unblock_update")):
             return "noota"
         if "devmode" in kinds:
@@ -5551,8 +4998,6 @@ class App(tk.Tk):
         active_count = sum(1 for kind in operations.values() if kind == "restore")
         if state == "activate":
             active_count = sum(1 for kind in operations.values() if kind in ("activate", "language", "webclip"))
-        elif state == "install":
-            active_count = sum(1 for kind in operations.values() if kind == "install_ipa")
         elif state == "reboot":
             active_count = sum(1 for kind in operations.values() if kind == "auto_activate")
         elif state == "backup":
@@ -5575,8 +5020,8 @@ class App(tk.Tk):
             active_count = connected_count
 
         progress_values = []
-        if state in ("restore", "install", "backup"):
-            wanted_kind = {"restore": "restore", "install": "install_ipa", "backup": "backup"}[state]
+        if state in ("restore", "backup"):
+            wanted_kind = {"restore": "restore", "backup": "backup"}[state]
             for udid, kind in operations.items():
                 row = self.rows.get(udid)
                 if kind == wanted_kind and row and hasattr(row, "pb"):
@@ -5859,7 +5304,6 @@ class App(tk.Tk):
             card.set_slot(idx + 1)
             card.grid_forget()
             card.grid(row=r, column=c, padx=4, pady=3, sticky="ew")
-        self._update_all_cards_ipa_status()
 
     def _available_udids(self):
         """Máy thật sự sẵn sàng cho thao tác hàng loạt: đang có trên USB và không
@@ -5964,10 +5408,6 @@ class App(tk.Tk):
 
             if need_relayout:
                 self._relayout_cards()
-                if getattr(self, "current_mode", "") == "IPA":
-                    self._refresh_ipa_list()
-            else:
-                self._update_all_cards_ipa_status()
 
             idle_ios27_cnt = 0
             idle_heavy_cnt = 0
@@ -6085,134 +5525,6 @@ class App(tk.Tk):
                 self.log(target_udid, f"Không khởi chạy được Restore: {exc}", is_err=True)
         
         self.after(150, self._hide_confirm_frame)
-
-    # ================== WORKER CÀI IPA HÀNG LOẠT ==================
-    def start_install_ipa_all(self):
-        if not self._require_license():
-            return
-        udids = self._available_udids()
-        if not udids:
-            messagebox.showwarning("CẢNH BÁO", "Không có thiết bị kết nối!")
-            return
-
-        ipa_dir = self.lbl_ipa_dir.cget("text").strip()
-        selected_ipas = [
-            os.path.join(ipa_dir, fn)
-            for fn, bv in self._ipa_vars.items()
-            if bv.get()
-        ]
-
-        if not selected_ipas:
-            messagebox.showwarning("CẢNH BÁO", "Chưa chọn file .ipa nào!")
-            return
-
-        uninstall_first = self.var_ipa_uninstall_first.get()
-
-        started_count = 0
-        for udid in udids:
-            if not self._begin_operation(udid, "install_ipa"):
-                continue
-            started_count += 1
-            threading.Thread(
-                target=self._install_ipa_worker,
-                args=(udid, selected_ipas, uninstall_first, True),
-                daemon=True,
-            ).start()
-        if started_count:
-            self._set_mascot_state("install", count=started_count, progress=0)
-
-    def _install_ipa_worker(self, udid, ipa_paths, uninstall_first=True, operation_reserved=False):
-        row = self.rows.get(udid)
-        if not SEMAPHORE.acquire(timeout=1):
-            if row: row.push_step("Chờ slot...")
-            SEMAPHORE.acquire()
-        try:
-            if not pair_validate(udid, log_fn=lambda s, **_: self.log(udid, s)):
-                if row: row.push_step("Lỗi Pair")
-                return
-
-            # TỰ ĐỘNG NHẬN DIỆN THÔNG MINH THEO UDID:
-            # Nếu danh sách file IPA có chứa file mang mã UDID của máy này,
-            # máy sẽ CHỈ CÀI ĐÚNG FILE ĐÓ (không bao giờ bị cài nhầm file của máy khác).
-            udid_clean = udid.lower().replace("-", "")
-            matched_ipas = [
-                p for p in ipa_paths
-                if udid.lower() in os.path.basename(p).lower()
-                or udid_clean in os.path.basename(p).lower().replace("-", "")
-            ]
-            if matched_ipas:
-                target_ipas = matched_ipas
-                self.log(udid, f"🎯 Khớp file IPA theo UDID: {os.path.basename(matched_ipas[0])}")
-            else:
-                # Nếu không có file mang UDID của máy này:
-                # Chỉ lấy file IPA chung (không mang mã UDID của máy khác trong tên)
-                udid_pat = re.compile(r'[0-9a-fA-F]{8}[-_][0-9a-fA-F]{16}|[0-9a-fA-F]{25,}')
-                generic_ipas = [
-                    p for p in ipa_paths
-                    if not udid_pat.search(os.path.basename(p))
-                ]
-                target_ipas = generic_ipas
-
-            # Lọc bỏ hoàn toàn các file gốc chưa ký (und3fined / unsigned)
-            target_ipas = [
-                p for p in target_ipas
-                if "und3fined" not in os.path.basename(p).lower()
-                and "unsigned" not in os.path.basename(p).lower()
-            ]
-            if not target_ipas:
-                self.log(udid, "⚠️ Máy này chưa có file IPA đã ký phù hợp trong danh sách!", is_err=True)
-                if row: row.push_step("Thiếu IPA ký")
-                return
-
-            total = len(target_ipas)
-            for idx, ipa_path in enumerate(target_ipas, 1):
-                label = os.path.basename(ipa_path)
-
-                # Gỡ app cũ dựa theo tên file ipa (phát hiện tiktok / tiktok lite)
-                if uninstall_first:
-                    fn_lower = label.lower()
-                    # Chuẩn hóa: đổi dấu gạch dưới, gạch ngang, dấu cách thành dấu chấm
-                    fn_norm = fn_lower.replace("_", ".").replace("-", ".").replace(" ", ".")
-                    uninstalled = False
-
-                    if "tiktok.lite" in fn_norm or "musicallylite" in fn_norm:
-                        uninstall_app_any(udid, BIDS_TIKTOK_LITE, "TikTok Lite", row,
-                                          lambda s, is_err=False: self.log(udid, s, is_err=is_err))
-                        uninstalled = True
-                    elif "tiktok.pro" in fn_norm:
-                        bid = _extract_bundle_id_from_ipa(ipa_path)
-                        bids = list(dict.fromkeys(([bid] if bid else []) + list(BIDS_TIKTOK_PRO)))
-                        uninstall_app_any(udid, bids, "TikTok Pro", row,
-                                          lambda s, is_err=False: self.log(udid, s, is_err=is_err))
-                        uninstalled = True
-                    elif "tiktok" in fn_norm or "musically" in fn_norm or "ugc" in fn_norm:
-                        uninstall_app_any(udid, BIDS_TIKTOK, "TikTok", row,
-                                          lambda s, is_err=False: self.log(udid, s, is_err=is_err))
-                        uninstalled = True
-
-                    # Fallback: Trích xuất bundle ID thực từ file IPA nếu tên file không khớp
-                    if not uninstalled:
-                        bid = _extract_bundle_id_from_ipa(ipa_path)
-                        if bid:
-                            self.log(udid, f"Gỡ app cũ (bundle: {bid})...")
-                            uninstall_app_any(udid, [bid], bid, row,
-                                              lambda s, is_err=False: self.log(udid, s, is_err=is_err))
-
-                short_label = f"[{idx}/{total}] {label[:15]}..."
-                if row: row.push_step(f"{short_label} Đang chuẩn bị...")
-                ok = install_ipa(
-                    udid, ipa_path, short_label,
-                    row,
-                    lambda s, is_err=False: self.log(udid, s, is_err=is_err)
-                )
-                status = "✓" if ok else "✗"
-                self.log(udid, f"[{idx}/{total}] Cài {label} {status}")
-
-            if row: row.push_step("Cài IPA xong")
-        finally:
-            SEMAPHORE.release()
-            if operation_reserved:
-                self.operations.end(udid, "install_ipa")
 
     # ================== WORKER BACKUP (CƠ CHẾ ĐẶT TÊN 1_iPhone, 2_iPhone...) ==================
     def start_backup_all(self):
@@ -7068,14 +6380,13 @@ class App(tk.Tk):
         n_bk = sum(kind == "backup" for kind in operations.values())
         n_act = sum(kind in ("activate", "auto_activate", "language", "webclip") for kind in operations.values())
         n_erase = sum(kind == "erase" for kind in operations.values())
-        n_ipa = sum(kind == "install_ipa" for kind in operations.values())
         n_dev = sum(kind == "devmode" for kind in operations.values())
         n_other = sum(
             kind in ("block_update", "unblock_update", "clear_crashlog", "clean_heavy", "reboot", "shutdown")
             for kind in operations.values()
         )
 
-        if any((n_rest, n_bk, n_act, n_erase, n_ipa, n_dev, n_other)):
+        if any((n_rest, n_bk, n_act, n_erase, n_dev, n_other)):
             details = []
             if n_erase > 0:
                 details.append(f"• {n_erase} máy iPhone đang XOÁ DỮ LIỆU (ERASE D.2)")
@@ -7083,8 +6394,6 @@ class App(tk.Tk):
                 details.append(f"• {n_rest} máy iPhone đang RESTORE dữ liệu")
             if n_bk > 0:
                 details.append(f"• {n_bk} máy iPhone đang SAO LƯU (BACKUP)")
-            if n_ipa > 0:
-                details.append(f"• {n_ipa} máy iPhone đang CÀI ĐẶT IPA")
             if n_dev > 0:
                 details.append(f"• {n_dev} máy iPhone đang BẬT DEVELOPER MODE")
             if n_act > 0:
@@ -7098,7 +6407,7 @@ class App(tk.Tk):
                 f"{detail_str}\n\n"
                 f"❌ NẾU BẠN TẮT APP NGAY LÚC NÀY:\n"
                 f"• Thiết bị đang Restore / Xoá dữ liệu sẽ bị ngắt giữa chừng ➔ RẤT DỄ TREO TÁO / LỖI HĐH!\n"
-                f"• Bản Backup đang tạo hoặc IPA đang cài sẽ bị gián đoạn!\n"
+                f"• Bản Backup đang tạo sẽ bị gián đoạn!\n"
                 f"• Thiết bị đang kích hoạt / bật DevMode sẽ chưa hoàn tất các bước cấu hình.\n\n"
                 f"👉 BẠN CÓ THỰC SỰ MUỐN DỪNG VÀ ÉP TẮT APP NGAY BÂY GIỜ KHÔNG?"
             )

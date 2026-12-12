@@ -178,58 +178,6 @@ class UninstallProgressTests(unittest.TestCase):
         self.assertEqual([100], card.percentages)
 
 
-class InstallProgressTests(unittest.TestCase):
-    def test_install_resets_stale_progress_and_waits_for_copy_output_before_claiming_copy(self):
-        """Catches the preflight delay being labelled as a file copy after an uninstall reached 100%."""
-        class Card:
-            def __init__(self):
-                self.steps = []
-                self.percentages = []
-
-            def push_step(self, text):
-                self.steps.append(text)
-
-            def set_pct(self, value):
-                self.percentages.append(value)
-
-        card = Card()
-
-        def stream(_command, on_line=None, timeout=None):
-            self.assertEqual("TikTok Lite: Đang khởi tạo cài đặt...", card.steps[-1])
-            on_line("Copying 'TikTok_Lite.ipa' to device... (5%)")
-            return 0, []
-
-        with patch.object(BB_RB, "run_stream", side_effect=stream):
-            result = BB_RB.install_ipa(
-                "TEST-UDID", "TikTok_Lite.ipa", "TikTok Lite", card, lambda *_args, **_kwargs: None
-            )
-
-        self.assertTrue(result)
-        self.assertEqual([0, 100], card.percentages)
-        self.assertIn("TikTok Lite: Đang chép file... (5%)", card.steps)
-
-    def test_successful_install_completes_card_progress(self):
-        """Catches a successful install leaving its card at the preflight 0% value."""
-        class Card:
-            def __init__(self):
-                self.percentages = []
-
-            def push_step(self, _text):
-                pass
-
-            def set_pct(self, value):
-                self.percentages.append(value)
-
-        card = Card()
-        with patch.object(BB_RB, "run_stream", return_value=(0, [])):
-            result = BB_RB.install_ipa(
-                "TEST-UDID", "TikTok_Lite.ipa", "TikTok Lite", card, lambda *_args, **_kwargs: None
-            )
-
-        self.assertTrue(result)
-        self.assertEqual([0, 100], card.percentages)
-
-
 class RestoreWorkflowTests(unittest.TestCase):
     def test_failed_restore_does_not_change_source_backup(self):
         """Catches restore preparation patching the stored source Info.plist."""
@@ -432,7 +380,6 @@ class SyncCardsRebootTests(unittest.TestCase):
             log=lambda udid, line, **kwargs: messages.append(line),
             _build_info=lambda udid, is_trusted=True: {"name": "iPhone (Not Trust)", "ios": "?", "trusted": is_trusted},
             _relayout_cards=lambda: None,
-            _update_all_cards_ipa_status=lambda: None,
             _refresh_mascot_state=lambda dev_cnt, untrusted_cnt: None,
             lbl_dev_count=make_label("dev_count"),
             lbl_trust_count=label,
@@ -563,7 +510,6 @@ class SyncCardsRebootTests(unittest.TestCase):
             rows={"a": make_card("a"), "b": make_card("b"), "c": make_card("c")},
             _reboot_hidden_cards={"a"},
             grid_container=types.SimpleNamespace(columnconfigure=lambda *a, **k: None),
-            _update_all_cards_ipa_status=lambda: None,
         )
         BB_RB.App._relayout_cards(app, cols=3)
 
@@ -604,7 +550,6 @@ class SyncCardsRebootTests(unittest.TestCase):
             _reboot_hidden_cards=set(),
             _calculate_columns=lambda: 4,
             grid_container=types.SimpleNamespace(columnconfigure=lambda *a, **k: None),
-            _update_all_cards_ipa_status=lambda: None,
         )
         BB_RB.App._relayout_cards(app)
 
@@ -1132,13 +1077,6 @@ class PipelineTruthTests(unittest.TestCase):
 
 
 class MascotStateTests(unittest.TestCase):
-    def test_ipa_install_operation_puts_astro_in_install_state(self):
-        """Catches IPA installation being rendered as Astro's idle-ready state."""
-        self.assertEqual(
-            "install",
-            BB_RB.App._resolve_mascot_state({"u1": "install_ipa"}, 10, 0),
-        )
-
     def test_work_state_takes_priority_over_connection_warnings(self):
         self.assertEqual(
             "restore",
@@ -1208,7 +1146,6 @@ class MascotStateTests(unittest.TestCase):
         """Catches Dev Mode, Reset or Update Blocker still rendering Astro as idle."""
         cases = {
             "restore": "restore",
-            "install_ipa": "install",
             "activate": "activate",
             "language": "activate",
             "webclip": "activate",
@@ -2118,7 +2055,6 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             log=lambda *_a, **_kw: None,
             _build_info=lambda u, is_trusted=True: {"name": "iPhone", "ios": "?", "trusted": is_trusted},
             _relayout_cards=lambda: None,
-            _update_all_cards_ipa_status=lambda: None,
             _refresh_mascot_state=lambda *_a: None,
             lbl_dev_count=label,
             lbl_trust_count=label,
@@ -2208,29 +2144,6 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         self.assertEqual(["u_ok"], [u for u, _ in app.pending_restore_map])
         self.assertTrue(any(u == "u_stuck" and "Chưa đọc được phiên bản iOS" in m for u, m in messages))
 
-    def test_install_ipa_uninstalls_tiktok_pro_without_touching_standard_tiktok(self):
-        """Bug #2: Installing a TikTok Pro IPA must uninstall BIDS_TIKTOK_PRO, not BIDS_TIKTOK."""
-        uninstalled = []
-        app = types.SimpleNamespace(
-            rows={},
-            log=lambda *_a, **_kw: None,
-            operations=BB_RB.OperationRegistry(),
-        )
-        udid = "00008101-000C604836FA001E"
-        app.operations.begin(udid, "install_ipa")
-        ipa_path = f"C:/ipas/TikTok_Pro_{udid}_Signed.ipa"
-
-        with patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
-            BB_RB, "_extract_bundle_id_from_ipa", return_value=""
-        ), patch.object(
-            BB_RB,
-            "uninstall_app_any",
-            side_effect=lambda _u, bids, label, *_rest: uninstalled.append((tuple(bids), label)) or True,
-        ), patch.object(BB_RB, "install_ipa", return_value=True):
-            BB_RB.App._install_ipa_worker(app, udid, [ipa_path], uninstall_first=True, operation_reserved=True)
-
-        self.assertEqual([(tuple(BB_RB.BIDS_TIKTOK_PRO), "TikTok Pro")], uninstalled)
-
     def test_profile_push_nonzero_exit_never_reports_false_success(self):
         """Bug #3: Error output containing 'install profile' or 'ok' must not pass when rc != 0."""
         app = types.SimpleNamespace(rows={}, log=lambda *_a, **_kw: None)
@@ -2289,8 +2202,8 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         self.assertEqual({}, app.operations.snapshot())
         self.assertTrue(seen_paths and not os.path.exists(seen_paths[0]))
 
-    def test_app_close_warns_for_erase_or_ipa_and_respects_cancel(self):
-        """Bug #7: Closing while erase/install_ipa/devmode is running must warn before terminating."""
+    def test_app_close_warns_for_erase_or_devmode_and_respects_cancel(self):
+        """Bug #7: Closing while erase/devmode is running must warn before terminating."""
         terminated = []
         app = types.SimpleNamespace(
             operations=BB_RB.OperationRegistry(),
@@ -2299,7 +2212,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             destroy=lambda: None,
         )
         app.operations.begin("u1", "erase")
-        app.operations.begin("u2", "install_ipa")
+        app.operations.begin("u2", "devmode")
 
         with patch.object(BB_RB.messagebox, "askyesno", return_value=False) as prompt, patch.object(
             BB_RB.os, "_exit"
@@ -2308,31 +2221,30 @@ class BugFixAuditRegressionTests(unittest.TestCase):
 
         self.assertEqual(1, prompt.call_count)
         self.assertIn("ERASE", prompt.call_args.args[1])
-        self.assertIn("IPA", prompt.call_args.args[1])
+        self.assertIn("DEVELOPER MODE", prompt.call_args.args[1])
         self.assertEqual([], terminated)
         self.assertEqual(0, hard_exit.call_count)
 
-    def test_settings_persists_ipas_dir_and_skips_write_back_during_apply(self):
-        """Bug #9: ipasDir round-trips through settings.json and _apply_settings_to_ui does not write disk."""
+    def test_settings_persists_webclip_and_skips_write_back_during_apply(self):
+        """Bug #9: settings round-trip via _save_settings_from_ui, strips legacy ipasDir, and _apply_settings_to_ui does not write disk."""
         with tempfile.TemporaryDirectory() as tmp:
             settings_fp = Path(tmp, "settings.json")
-            custom_ipas = Path(tmp, "my_ipas")
-            custom_ipas.mkdir()
+            settings_fp.write_text(json.dumps({"ipasDir": "C:/legacy/ipas"}), encoding="utf-8")
             lbl = lambda val="": types.SimpleNamespace(
                 val=val,
                 cget=lambda _k, self_d={"v": val}: self_d["v"],
                 config=lambda **kw: None,
             )
-            ipa_holder = {"v": str(custom_ipas)}
-            lbl_ipa = types.SimpleNamespace(
-                cget=lambda _k: ipa_holder["v"],
-                config=lambda **kw: ipa_holder.__setitem__("v", kw.get("text", ipa_holder["v"])),
+            store_a_holder = {"v": "A_PATH"}
+            lbl_a = types.SimpleNamespace(
+                cget=lambda _k: store_a_holder["v"],
+                config=lambda **kw: store_a_holder.__setitem__("v", kw.get("text", store_a_holder["v"])),
             )
+            link2_holder = {"v": "https://example.com/"}
             app = types.SimpleNamespace(
-                lbl_path_a=lbl("A"),
-                lbl_path_b=lbl("B"),
-                lbl_path_gen=lbl("G"),
-                lbl_ipa_dir=lbl_ipa,
+                lbl_path_a=lbl_a,
+                lbl_path_b=lbl("B_PATH"),
+                lbl_path_gen=lbl("G_PATH"),
                 lbl_current_lang=types.SimpleNamespace(config=lambda **kw: None),
                 var_tik=types.SimpleNamespace(get=lambda: False, set=lambda _v: None),
                 var_lite=types.SimpleNamespace(get=lambda: True, set=lambda _v: None),
@@ -2344,7 +2256,10 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 var_active_store=types.SimpleNamespace(get=lambda: "A", set=lambda _v: None),
                 var_show_extra_tabs=types.SimpleNamespace(get=lambda: True, set=lambda _v: None),
                 var_custom_webclip_link=types.SimpleNamespace(get=lambda: "", set=lambda _v: None),
-                var_custom_webclip_link2=types.SimpleNamespace(get=lambda: "https://example.com/", set=lambda _v: None),
+                var_custom_webclip_link2=types.SimpleNamespace(
+                    get=lambda: link2_holder["v"],
+                    set=lambda v: link2_holder.__setitem__("v", v),
+                ),
                 daily_restore_date="2026-11-25",
                 daily_restore_count=5,
                 hourly_restore_stats=HourlyRestoreStats("2026-11-25", {"09": 5}),
@@ -2361,16 +2276,17 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             with patch.object(BB_RB, "SETTINGS_FP", str(settings_fp)):
                 app._save_settings_from_ui()
                 saved = json.loads(settings_fp.read_text(encoding="utf-8"))
-                self.assertEqual(str(custom_ipas), saved["ipasDir"])
+                self.assertNotIn("ipasDir", saved)
+                self.assertEqual("A_PATH", saved["storeA"])
                 self.assertEqual("https://example.com/", saved["customWebclipLink2"])
                 self.assertEqual([], list(Path(tmp).glob(".settings_*.tmp")))
 
-                ipa_holder["v"] = "OLD"
+                store_a_holder["v"] = "OLD"
                 mtime_before = settings_fp.stat().st_mtime_ns
                 with patch.object(BB_RB, "_write_json_atomic") as atomic_mock:
                     BB_RB.App._apply_settings_to_ui(app, saved)
                     self.assertEqual(0, atomic_mock.call_count)
-                self.assertEqual(str(custom_ipas), ipa_holder["v"])
+                self.assertEqual("A_PATH", store_a_holder["v"])
                 self.assertEqual(mtime_before, settings_fp.stat().st_mtime_ns)
 
     def test_skip_setup_cloud_config_strips_byte_archive_and_keeps_expected_prefix(self):
@@ -2755,19 +2671,16 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         self.assertEqual(BB_RB.COLOR_IOS_27_ACCENT, BB_RB._ios_version_color("27.0"))
         self.assertEqual(BB_RB.COLOR_IOS_27_ACCENT, BB_RB._ios_version_color("27.1.2"))
 
-        fake_app = types.SimpleNamespace(_check_device_ipa_match=lambda _u: (False, ""))
         root = BB_RB.tk.Tk()
         root.withdraw()
         try:
             card26 = BB_RB.DeviceCard(
                 root, "u26",
                 {"name": "iPhone", "ios": "26.6.1", "model": "iPhone13,1", "ecid": "1", "trusted": True},
-                app_ref=fake_app,
             )
             card27 = BB_RB.DeviceCard(
                 root, "u27",
                 {"name": "iPhone", "ios": "27.0.1", "model": "iPhone13,1", "ecid": "2", "trusted": True},
-                app_ref=fake_app,
             )
             self.assertEqual(BB_RB.COLOR_TEXT_WHITE, str(card26.lbl_ios.cget("fg")))
             self.assertEqual(BB_RB.COLOR_IOS_27_ACCENT, str(card27.lbl_ios.cget("fg")))
@@ -3388,6 +3301,133 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             ],
             [c.args[0] for c in cap.call_args_list],
         )
+
+    def test_device_card_omits_udid_and_ipa_labels_for_compact_grid(self):
+        """Thẻ thiết bị bỏ cả dòng UDID và '(Chưa có IPA ký)' / set_ipa_match để lưới 20 máy gọn chiều cao, vẫn giữ self.udid + badge dung lượng."""
+        root = BB_RB.tk.Tk()
+        root.withdraw()
+        try:
+            udid = "00008101-001140442669003A"
+            card = BB_RB.DeviceCard(
+                root,
+                udid,
+                {
+                    "name": "iPhone",
+                    "ios": "26.6.1",
+                    "model": "iPhone13,1",
+                    "ecid": "123",
+                    "trusted": True,
+                    "storage": {"used_gb": 25.0, "total_gb": 64, "free_gb": 31.0},
+                },
+            )
+            self.assertEqual(udid, card.udid)
+            self.assertFalse(hasattr(card, "lbl_udid"))
+            self.assertFalse(hasattr(card, "_restore_udid_display"))
+            self.assertFalse(hasattr(card, "set_ipa_match"))
+            self.assertEqual("25/64GB", str(card.lbl_storage.cget("text")))
+        finally:
+            root.destroy()
+
+    def test_ipa_tab_removed_and_seven_utility_buttons_exposed_on_top_bar(self):
+        """Tab Cài IPA bị gỡ hoàn toàn khỏi App; 7 nút tiện ích giữ nguyên trên hàng 3 top_card."""
+        for removed_attr in (
+            "_setup_ipa_panel",
+            "_switch_to_ipa",
+            "start_install_ipa_all",
+            "_install_ipa_worker",
+            "_update_all_cards_ipa_status",
+            "_check_device_ipa_match",
+            "_refresh_ipa_list",
+        ):
+            self.assertFalse(hasattr(BB_RB.App, removed_attr), f"Must remove {removed_attr}")
+        self.assertFalse(hasattr(BB_RB, "install_ipa"))
+        self.assertNotIn("ipasDir", BB_RB.DEFAULT_SETTINGS)
+
+        # Kiểm tra App._setup_ui dựng đủ 7 nút tiện ích và đúng 2 tab Restore/Backup (không còn btn_tab_ipa)
+        root = BB_RB.tk.Tk()
+        root.withdraw()
+        try:
+            frame = BB_RB.tk.Frame(root)
+            for name, value in (
+                ("var_lang_locale", BB_RB.tk.StringVar(value="ja_JP|ja")),
+                ("var_set_lang_after_active", BB_RB.tk.BooleanVar(value=True)),
+                ("var_show_extra_tabs", BB_RB.tk.BooleanVar(value=True)),
+                ("var_custom_webclip_link", BB_RB.tk.StringVar(value="")),
+                ("var_custom_webclip_link2", BB_RB.tk.StringVar(value="")),
+                ("var_active_store", BB_RB.tk.StringVar(value="A")),
+                ("var_auto_activate_after_restore", BB_RB.tk.BooleanVar(value=False)),
+                ("var_auto_webclip_after_restore", BB_RB.tk.BooleanVar(value=False)),
+                ("var_auto_block_update_after_restore", BB_RB.tk.BooleanVar(value=False)),
+                ("var_auto_reboot_ios27", BB_RB.tk.BooleanVar(value=False)),
+                ("restore_done_count", 0),
+                ("daily_restore_count", 0),
+                ("hourly_restore_stats", BB_RB.HourlyRestoreStats("2026-12-12", {})),
+            ):
+                setattr(frame, name, value)
+            for method_name in (
+                "_setup_restore_panel",
+                "_setup_backup_panel",
+                "_switch_to_restore",
+                "_switch_to_backup",
+                "_toggle_extra_tabs",
+                "_save_settings_from_ui",
+                "_bind_context_menu",
+                "_on_store_switch",
+                "_on_canvas_configure",
+                "_hide_confirm_frame",
+                "_execute_confirmed_restore",
+                "_show_hourly_restore_history",
+                "_confirm_reset_daily_restore_counter",
+                "_reset_restore_counter",
+                "open_lang_popup",
+                "set_language_locale_all",
+                "batch_activate_all",
+                "create_custom_webclip_all",
+                "install_tiktok_webclip_all",
+                "install_tiktok_lite_webclip_all",
+                "install_tiktok_pro_webclip_all",
+                "batch_reboot_all",
+                "batch_shutdown_all",
+                "batch_erase_all",
+                "batch_block_update_all",
+                "batch_unblock_update_all",
+                "batch_clear_crashlogs_all",
+                "batch_enable_devmode_all",
+                "batch_clean_heavy_devices",
+                "batch_reboot_ios27",
+                "start_backup_all",
+                "start_restore_all",
+                "_confirm_reset_restore_counter",
+                "_browse",
+            ):
+                setattr(frame, method_name, lambda *_a, **_kw: None)
+            frame._switch_to_restore = types.MethodType(BB_RB.App._switch_to_restore, frame)
+            frame._switch_to_backup = types.MethodType(BB_RB.App._switch_to_backup, frame)
+            frame._apply_extra_tabs_visibility = types.MethodType(BB_RB.App._apply_extra_tabs_visibility, frame)
+            frame._setup_restore_panel = types.MethodType(BB_RB.App._setup_restore_panel, frame)
+            frame._setup_backup_panel = types.MethodType(BB_RB.App._setup_backup_panel, frame)
+
+            BB_RB.App._setup_ui(frame)
+
+            self.assertFalse(hasattr(frame, "btn_tab_ipa"))
+            self.assertFalse(hasattr(frame, "frame_ipa_panel"))
+            self.assertTrue(hasattr(frame, "btn_tab_restore"))
+            self.assertTrue(hasattr(frame, "btn_tab_backup"))
+
+            util_buttons = (
+                "btn_util_reboot",
+                "btn_util_shutdown",
+                "btn_util_erase",
+                "btn_util_block_update",
+                "btn_util_unblock_update",
+                "btn_util_clear_crashlog",
+                "btn_util_devmode",
+            )
+            for bname in util_buttons:
+                self.assertTrue(hasattr(frame, bname), f"Missing {bname}")
+                self.assertTrue(getattr(frame, bname).winfo_exists())
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":
