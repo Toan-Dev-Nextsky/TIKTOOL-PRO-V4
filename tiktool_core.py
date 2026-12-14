@@ -850,8 +850,8 @@ def transfer_backup_immutable(source: str, destination_root: str) -> str:
 
 
 WEBCLIP_SLOT_UUIDS = (
-    "25D6C092087144F0ABA4B289C26E1C38",
-    "25D6C092087144F0ABA4B289C26E1C39",
+    "A1B2C3D4E5F64789A0B1C2D3E4F50001",
+    "A1B2C3D4E5F64789A0B1C2D3E4F50002",
 )
 _WEBCLIP_COLORS = (
     (14, 165, 233),
@@ -1030,7 +1030,9 @@ def _update_icon_state(
     for clip_uuid in active_uuids:
         if clip_uuid in present:
             continue
-        if anchor_loc is not None:
+        if isinstance(icon_lists[0], list) and len(icon_lists[0]) < 20:
+            icon_lists[0].append(clip_uuid)
+        elif anchor_loc is not None:
             p_idx, i_idx = anchor_loc
             icon_lists[p_idx].insert(i_idx + 1, clip_uuid)
             anchor_loc = (p_idx, i_idx + 1)
@@ -1114,10 +1116,10 @@ def inject_webclips_into_backup(
                 "ConfigurationIsManaged": False,
                 "ContentMode": "UIWebClipContentModeRecommended",
                 "Eligibility": 0,
-                "FullScreen": False,
+                "FullScreen": True,
                 "IconIsPrecomposed": True,
                 "IconIsScreenShotBased": False,
-                "IgnoreManifestScope": True,
+                "IgnoreManifestScope": False,
                 "IsAppClip": False,
                 "Orientations": 0,
                 "PlaceholderBundleIdentifier": f"com.apple.WebKit.PushBundle.{clip_uuid}",
@@ -1125,7 +1127,7 @@ def inject_webclips_into_backup(
                 "Title": label,
                 "TrustedClientBundleIdentifiers": ["com.apple.mobilesafari"],
                 "URL": url,
-                "WebClipStatusBarStyle": "UIWebClipStatusBarStyleDefault",
+                "WebClipStatusBarStyle": "UIWebClipStatusBarStyleLegacyBlackTranslucent",
             }
             info_bytes = plistlib.dumps(info_payload, fmt=plistlib.FMT_BINARY)
             _write_backup_blob(bk, info_fid, info_bytes)
