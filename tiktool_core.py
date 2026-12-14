@@ -1215,3 +1215,89 @@ def inject_webclips_into_backup(
             except OSError:
                 pass
     return items
+
+
+SOFTWARE_UPDATE_PREF_REL = "Library/Preferences/com.apple.softwareupdateservicesd.plist"
+SOFTWARE_UPDATE_DISABLED_KEYS = {
+    "SUAutomaticDownloadEnabled": False,
+    "SUAutomaticUpdateV2Enabled": False,
+    "SUAutomaticUpdateEnabled": False,
+    "SUAutoInstallSystemDataFiles": False,
+}
+
+
+def ensure_auto_ota_disabled_in_backup(backup_dir: str | Path) -> bool:
+    """Idempotently disable iOS automatic OTA download/install inside a backup once."""
+    bk = Path(backup_dir)
+    su_fid = _backup_file_id("HomeDomain", SOFTWARE_UPDATE_PREF_REL)
+    su_fp = bk / su_fid[:2] / su_fid
+    existing_pl: dict = {}
+    if su_fp.is_file():
+        try:
+            loaded = plistlib.loads(su_fp.read_bytes())
+            if isinstance(loaded, dict):
+                existing_pl = loaded
+                if all(existing_pl.get(k) is v for k, v in SOFTWARE_UPDATE_DISABLED_KEYS.items()):
+                    return False
+        except Exception:
+            pass
+
+    manifest_db = bk / "Manifest.db"
+    if not manifest_db.is_file():
+        return False
+    try:
+        with open(manifest_db, "rb") as handle:
+            if handle.read(16) != b"SQLite format 3\x00":
+                return False
+    except OSError:
+        return False
+
+    now_ts = int(time.time())
+    merged_pl = dict(existing_pl)
+    merged_pl.update(SOFTWARE_UPDATE_DISABLED_KEYS)
+    new_bytes = plistlib.dumps(merged_pl, fmt=plistlib.FMT_BINARY)
+    _write_backup_blob(bk, su_fid, new_bytes)
+
+    conn = sqlite3.connect(str(manifest_db))
+    try:
+        for parent_rel, inode in (("Library", 94010), ("Library/Preferences", 94011)):
+            parent_fid = _backup_file_id("HomeDomain", parent_rel)
+            if not conn.execute(
+                "SELECT 1 FROM Files WHERE fileID = ? AND domain = 'HomeDomain'",
+                (parent_fid,),
+            ).fetchone():
+                _upsert_manifest_row(
+                    conn,
+                    parent_fid,
+                    "HomeDomain",
+                    parent_rel,
+                    2,
+                    _make_mbfile_blob(parent_rel, is_dir=True, inode=inode, now_ts=now_ts),
+                )
+
+        existing_row = conn.execute(
+            "SELECT file FROM Files WHERE fileID = ? AND domain = 'HomeDomain'",
+            (su_fid,),
+        ).fetchone()
+        blob = (
+            _update_existing_file_blob(existing_row[0], SOFTWARE_UPDATE_PREF_REL, new_bytes, now_ts)
+            if existing_row and existing_row[0]
+            else _make_mbfile_blob(
+                SOFTWARE_UPDATE_PREF_REL, is_dir=False, data=new_bytes, inode=94250, now_ts=now_ts
+            )
+        )
+        _upsert_manifest_row(conn, su_fid, "HomeDomain", SOFTWARE_UPDATE_PREF_REL, 1, blob)
+        conn.commit()
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.commit()
+    finally:
+        conn.close()
+
+    for suffix in ("-wal", "-shm"):
+        wal_fp = bk / f"Manifest.db{suffix}"
+        if wal_fp.is_file():
+            try:
+                wal_fp.unlink()
+            except OSError:
+                pass
+    return True

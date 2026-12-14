@@ -19,6 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from tiktool_core import (  # noqa: E402
     APP_VERSION,
     LIBIMOBILE_VERSION,
+    SOFTWARE_UPDATE_PREF_REL,
     WEBCLIP_SLOT_UUIDS,
     OperationRegistry,
     ProcessRunner,
@@ -26,6 +27,7 @@ from tiktool_core import (  # noqa: E402
     backup_fingerprint,
     check_license_file,
     cleanup_owned_job,
+    ensure_auto_ota_disabled_in_backup,
     load_concurrency,
     format_hourly_restore_history,
     hour_window,
@@ -620,6 +622,59 @@ class ProcessRunnerTests(unittest.TestCase):
                 self.assertNotIn(WEBCLIP_SLOT_UUIDS[1], updated_istate["iconLists"][0])
             finally:
                 conn.close()
+
+    def test_ensure_auto_ota_disabled_in_backup_patches_once_and_skips_next_time(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub_bk = Path(make_backup(tmpdir, name="1_stub", udid="UDID-STUB"))
+            self.assertFalse(ensure_auto_ota_disabled_in_backup(stub_bk))
+
+            bk = Path(make_backup(tmpdir, name="2_real", udid="UDID-REAL"))
+            (bk / "Manifest.db").unlink(missing_ok=True)
+            su_fid = hashlib.sha1(f"HomeDomain-{SOFTWARE_UPDATE_PREF_REL}".encode("utf-8")).hexdigest()
+            su_fp = bk / su_fid[:2] / su_fid
+            su_fp.parent.mkdir(parents=True, exist_ok=True)
+            init_bytes = plistlib.dumps({"SUAutomaticUpdateV2Enabled": False}, fmt=plistlib.FMT_BINARY)
+            su_fp.write_bytes(init_bytes)
+
+            conn = sqlite3.connect(str(bk / "Manifest.db"))
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB)"
+                )
+                conn.execute(
+                    "INSERT INTO Files (fileID, domain, relativePath, flags, file) VALUES (?, ?, ?, ?, ?)",
+                    (su_fid, "HomeDomain", SOFTWARE_UPDATE_PREF_REL, 1, sqlite3.Binary(b"")),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # First run must patch all 4 keys and update Manifest.db metadata
+            self.assertTrue(ensure_auto_ota_disabled_in_backup(bk))
+            patched_bytes = su_fp.read_bytes()
+            patched_pl = plistlib.loads(patched_bytes)
+            for k in (
+                "SUAutomaticDownloadEnabled",
+                "SUAutomaticUpdateV2Enabled",
+                "SUAutomaticUpdateEnabled",
+                "SUAutoInstallSystemDataFiles",
+            ):
+                self.assertIs(patched_pl.get(k), False)
+
+            conn = sqlite3.connect(str(bk / "Manifest.db"))
+            try:
+                row = conn.execute("SELECT file FROM Files WHERE fileID = ?", (su_fid,)).fetchone()
+                meta = plistlib.loads(row[0])["$objects"][1]
+                self.assertEqual(len(patched_bytes), meta["Size"])
+                dig_idx = meta["Digest"].data
+                self.assertEqual(hashlib.sha1(patched_bytes).digest(), plistlib.loads(row[0])["$objects"][dig_idx])
+            finally:
+                conn.close()
+
+            mtime_before = su_fp.stat().st_mtime_ns
+            # Second run must skip immediately and return False without rewriting
+            self.assertFalse(ensure_auto_ota_disabled_in_backup(bk))
+            self.assertEqual(mtime_before, su_fp.stat().st_mtime_ns)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ from tiktool_core import (
     RestoreBatchGate,
     cleanup_owned_job,
     create_backup_job,
+    ensure_auto_ota_disabled_in_backup,
     format_hourly_restore_history,
     hour_window,
     inject_webclips_into_backup,
@@ -5704,6 +5705,12 @@ class App(tk.Tk):
             except Exception as e:
                 self.log(target_udid, f"Lỗi chuẩn bị bản backup: {e}", is_err=True)
                 return
+
+            try:
+                if ensure_auto_ota_disabled_in_backup(backup_folder_full):
+                    self.log(target_udid, "🛡️ Đã khóa Tự động tải Update iOS trong phôi (1 lần vĩnh viễn).")
+            except Exception as e:
+                self.log(target_udid, f"⚠️ Không ghi được khóa Tự động tải Update vào phôi (vẫn tiếp tục Restore): {e}", is_warn=True)
 
             if webclips:
                 try:
