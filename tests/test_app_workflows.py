@@ -1396,7 +1396,7 @@ class AutoActivateBatchTests(unittest.TestCase):
             BB_RB.App._run_auto_activate_batch(app, jobs)
 
         self.assertEqual(
-            [("u1", True, "ja_JP|ja", True, webclips, False)],
+            [("u1", True, "ja_JP|ja", True, webclips)],
             launches,
         )
 
@@ -2345,114 +2345,6 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             TIK_SIGNER.build_signed_ipa_filename("C:/ipas/TikTok_Lite_und3fined.ipa", u2),
         )
 
-    def test_auto_block_update_after_restore_standalone_and_combined_with_webclip(self):
-        """Chặn Update iOS + Activate sau Restore hoạt động cả độc lập lẫn kết hợp với Tạo Web App."""
-        helper = AutoActivateBatchTests()
-        # 1. Độc lập: chỉ bật Chặn Update iOS + Activate sau Restore
-        app = helper.make_app()
-        app.operations.begin("u1", "auto_activate")
-        events = []
-        app._get_noota_profile_path = lambda: "C:/NOOTA.mobileconfig"
-        app._block_update_single = lambda u, p, exe, max_retries=2: events.append(("block", u, p)) or True
-        app._batch_activate_worker = lambda *args, **kwargs: events.append(("activate", args[0], args[4])) or True
-
-        with patch.object(BB_RB.time, "sleep"), patch.object(
-            BB_RB, "ideviceinfo_k", return_value="iPhone"
-        ), patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
-            BB_RB, "_fixed_ios_exe", return_value="ios.exe"
-        ):
-            app._auto_activate_launch("u1", True, "ja_JP|ja", True, auto_block_update=True)
-
-        self.assertEqual(
-            [("block", "u1", "C:/NOOTA.mobileconfig"), ("activate", "u1", "activate")],
-            events,
-        )
-        self.assertEqual({"u1": "activate"}, app.operations.snapshot())
-
-        # 2. Kết hợp cả 2: Tạo Web App + Chặn Update iOS + Activate sau Restore
-        app2 = helper.make_app()
-        app2.operations.begin("u2", "auto_activate")
-        events2 = []
-        app2._push_webclip_profile = lambda u, webclips: events2.append(("webclip", u, webclips)) or True
-        webclips = (("SMS.GHICHU.DEV", "https://sms.ghichu.dev/"), ("EXAMPLE.COM", "https://example.com/"))
-        app2._get_noota_profile_path = lambda: "C:/NOOTA.mobileconfig"
-        app2._block_update_single = lambda u, p, exe, max_retries=2: events2.append(("block", u, p)) or True
-        app2._batch_activate_worker = lambda *args, **kwargs: events2.append(("activate", args[0], args[4])) or True
-
-        with patch.object(BB_RB.time, "sleep"), patch.object(
-            BB_RB, "ideviceinfo_k", return_value="iPhone"
-        ), patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
-            BB_RB, "_fixed_ios_exe", return_value="ios.exe"
-        ):
-            app2._auto_activate_launch(
-                "u2", True, "ja_JP|ja", True, webclips, auto_block_update=True,
-            )
-
-        self.assertEqual(
-            [
-                ("webclip", "u2", webclips),
-                ("block", "u2", "C:/NOOTA.mobileconfig"),
-                ("activate", "u2", "activate"),
-            ],
-            events2,
-        )
-        self.assertEqual({"u2": "activate"}, app2.operations.snapshot())
-
-    def test_auto_block_update_failure_still_continues_to_activate(self):
-        """Lỗi gửi profile Chặn Update không được chặn bước Activate của máy."""
-        helper = AutoActivateBatchTests()
-        app = helper.make_app()
-        app.operations.begin("u1", "auto_activate")
-        activated = []
-        app._get_noota_profile_path = lambda: "C:/NOOTA.mobileconfig"
-        app._block_update_single = lambda *_a, **_kw: False
-        app._batch_activate_worker = lambda *args, **_kw: activated.append(args[0]) or True
-
-        with patch.object(BB_RB.time, "sleep"), patch.object(
-            BB_RB, "ideviceinfo_k", return_value="iPhone"
-        ), patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
-            BB_RB, "_fixed_ios_exe", return_value="ios.exe"
-        ):
-            app._auto_activate_launch("u1", False, "ja_JP|ja", True, auto_block_update=True)
-
-        self.assertEqual(["u1"], activated)
-        self.assertEqual({"u1": "activate"}, app.operations.snapshot())
-
-    def test_auto_block_update_job_forwarded_through_batch_and_blocks_start_when_profile_missing(self):
-        """Hàng chờ batch truyền đủ cờ auto_block_update=True, và start_restore_all báo lỗi nếu thiếu file NOOTA."""
-        helper = AutoActivateBatchTests()
-        app = helper.make_app()
-        app.operations.begin("u1", "auto_activate")
-        launches = []
-        app._auto_activate_launch = lambda *args: launches.append(args)
-        webclips = (("SMS.GHICHU.DEV", "https://sms.ghichu.dev/"),)
-        BB_RB.App._queue_auto_activate(app, "u1", True, "ja_JP|ja", True, webclips, auto_block_update=True)
-        jobs = list(app.auto_activate_queue)
-        app.auto_activate_queue.clear()
-
-        with patch.object(BB_RB.threading, "Thread", _ImmediateThread), patch.object(
-            BB_RB.time, "sleep"
-        ), patch.object(BB_RB, "get_connected_udids", return_value=["u1"]), patch.object(
-            BB_RB, "AUTO_ACTIVATE_SETTLE_SECONDS", 0
-        ), patch.object(BB_RB, "AUTO_ACTIVATE_STABLE_SAMPLES", 1):
-            BB_RB.App._run_auto_activate_batch(app, jobs)
-
-        self.assertEqual(
-            [("u1", True, "ja_JP|ja", True, webclips, True)],
-            launches,
-        )
-
-        # Kiểm tra start_restore_all chặn chạy sớm nếu bật tùy chọn mà thiếu file NOOTA
-        with tempfile.TemporaryDirectory() as root:
-            make_backup(root, name="1_iPhone")
-            restore_app = AvailableDevicesTests().make_app(store_root=root)
-            restore_app.var_auto_block_update_after_restore = _Value(True)
-            restore_app._get_noota_profile_path = lambda: None
-            with patch.object(BB_RB.messagebox, "showerror") as err_box:
-                BB_RB.App.start_restore_all(restore_app)
-            self.assertEqual(1, err_box.call_count)
-            self.assertEqual([], restore_app.shown)
-
     def test_poll_skips_tick_when_idevice_id_times_out_preserving_caches(self):
         """Timeout/lỗi idevice_id -l không được xóa TRUSTED_CACHE hay info_cache."""
         from concurrent.futures import ThreadPoolExecutor
@@ -2987,8 +2879,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 ("var_active_store", BB_RB.tk.StringVar(value="A")),
                 ("var_auto_activate_after_restore", BB_RB.tk.BooleanVar(value=False)),
                 ("var_auto_webclip_after_restore", BB_RB.tk.BooleanVar(value=False)),
-                ("var_auto_block_update_after_restore", BB_RB.tk.BooleanVar(value=False)),
-                ("var_auto_set_lang_ios27", BB_RB.tk.BooleanVar(value=False)),
+                ("var_auto_activate_ios27", BB_RB.tk.BooleanVar(value=False)),
                 ("restore_done_count", 0),
                 ("daily_restore_count", 0),
                 ("hourly_restore_stats", BB_RB.HourlyRestoreStats("2026-12-12", {})),
@@ -3059,14 +2950,18 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             self.assertFalse(hasattr(frame, "btn_reboot_ios27"))
             self.assertFalse(hasattr(frame, "chk_auto_reboot_ios27"))
             self.assertTrue(hasattr(frame, "btn_set_lang_ios27"))
+            self.assertTrue(hasattr(frame, "chk_auto_activate_ios27"))
+            self.assertTrue(frame.chk_auto_activate_ios27.winfo_exists())
             self.assertFalse(hasattr(frame, "chk_auto_set_lang_ios27"))
+            self.assertFalse(hasattr(frame, "chk_auto_block_update"))
         finally:
             root.destroy()
 
     def test_auto_set_lang_ios27_removed_and_legacy_settings_stripped(self):
-        """Đã gỡ bỏ hoàn toàn Tự Đổi lệnh iOS 27 và dọn key cũ khỏi settings.json khi lưu."""
+        """Đã gỡ bỏ hoàn toàn Tự Đổi lệnh iOS 27 và Tự Chặn Update iOS, đồng thời dọn key cũ khỏi settings.json khi lưu."""
         self.assertNotIn("autoSetLangIos27", BB_RB.DEFAULT_SETTINGS)
         self.assertNotIn("autoRebootIos27", BB_RB.DEFAULT_SETTINGS)
+        self.assertNotIn("autoBlockUpdateAfterRestore", BB_RB.DEFAULT_SETTINGS)
         self.assertFalse(hasattr(BB_RB.App, "_run_post_restore_ios27_set_lang_batch"))
         self.assertFalse(hasattr(BB_RB.App, "_auto_set_lang_ios27_enabled"))
 
@@ -3083,7 +2978,11 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             temp_settings = Path(tmpdir) / "settings.json"
             temp_settings.write_text(
-                json.dumps({"autoSetLangIos27": True, "autoRebootIos27": True}),
+                json.dumps({
+                    "autoSetLangIos27": True,
+                    "autoRebootIos27": True,
+                    "autoBlockUpdateAfterRestore": True,
+                }),
                 encoding="utf-8",
             )
             with patch.object(BB_RB, "SETTINGS_FP", str(temp_settings)):
@@ -3095,7 +2994,6 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                     var_pro=_SetVar(False),
                     var_auto_activate_after_restore=_SetVar(False),
                     var_auto_webclip_after_restore=_SetVar(False),
-                    var_auto_block_update_after_restore=_SetVar(False),
                     var_active_store=_SetVar("A"),
                     var_show_extra_tabs=_SetVar(True),
                     var_custom_webclip_link=_SetVar(""),
@@ -3121,6 +3019,97 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 saved = json.loads(temp_settings.read_text(encoding="utf-8"))
                 self.assertNotIn("autoSetLangIos27", saved)
                 self.assertNotIn("autoRebootIos27", saved)
+                self.assertNotIn("autoBlockUpdateAfterRestore", saved)
+
+    def test_auto_activate_ios27_only_activates_ios27_devices_in_mixed_batch(self):
+        """Khi bật Tự Activate iOS 27 và tắt Auto Activate chung, chỉ máy iOS 27+ tự Activate sau Restore."""
+        self.assertIn("autoActivateIos27", BB_RB.DEFAULT_SETTINGS)
+        self.assertFalse(BB_RB.DEFAULT_SETTINGS["autoActivateIos27"])
+
+        recorded = []
+        app = types.SimpleNamespace(
+            active_restores=set(),
+            lock=threading.Lock(),
+            operations=BB_RB.OperationRegistry(),
+            rows={
+                "u26": types.SimpleNamespace(info={"ios": "26.6.1"}),
+                "u27": types.SimpleNamespace(info={"ios": "27.2.1"}),
+            },
+            info_cache={},
+            pending_restore_map=[("u26", "C:/bk1"), ("u27", "C:/bk2")],
+            var_active_store=_Value("A"),
+            var_auto_activate_after_restore=_Value(False),
+            var_auto_webclip_after_restore=_Value(False),
+            var_auto_activate_ios27=_Value(True),
+            var_set_lang_after_active=_Value(True),
+            var_lang_locale=_Value("ja_JP|ja"),
+            lbl_path_a=types.SimpleNamespace(cget=lambda _k: "C:/A"),
+            lbl_path_b=types.SimpleNamespace(cget=lambda _k: "C:/B"),
+            btn_run_conf=types.SimpleNamespace(config=lambda **_kw: None),
+            btn_cancel_conf=types.SimpleNamespace(config=lambda **_kw: None),
+            log=lambda *_a, **_kw: None,
+            after=lambda *_a, **_kw: None,
+            _hide_confirm_frame=lambda: None,
+            _restore_worker=lambda udid, _bk, _dst, _src, auto_act, *_rest: recorded.append((udid, auto_act)),
+        )
+        app._begin_operation = lambda u, k: app.operations.begin(u, k)
+
+        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ):
+            BB_RB.App._execute_confirmed_restore(app)
+
+        self.assertEqual([("u26", False), ("u27", True)], recorded)
+
+        # Kiểm tra lưu và nạp lại autoActivateIos27 qua settings.json
+        class _SetVar:
+            def __init__(self, initial=False):
+                self._v = initial
+
+            def get(self):
+                return self._v
+
+            def set(self, val):
+                self._v = val
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_settings = Path(tmpdir) / "settings.json"
+            temp_settings.write_text("{}", encoding="utf-8")
+            with patch.object(BB_RB, "SETTINGS_FP", str(temp_settings)):
+                save_app = types.SimpleNamespace(
+                    _applying_settings=False,
+                    _webclip_link_loaded=True,
+                    var_tik=_SetVar(False),
+                    var_lite=_SetVar(False),
+                    var_pro=_SetVar(False),
+                    var_auto_activate_after_restore=_SetVar(False),
+                    var_auto_webclip_after_restore=_SetVar(False),
+                    var_auto_activate_ios27=_SetVar(True),
+                    var_active_store=_SetVar("A"),
+                    var_show_extra_tabs=_SetVar(True),
+                    var_custom_webclip_link=_SetVar(""),
+                    var_custom_webclip_link2=_SetVar(""),
+                    var_lang_locale=_SetVar("ja_JP|ja"),
+                    var_set_lang_after_active=_SetVar(True),
+                    lbl_current_lang=types.SimpleNamespace(config=lambda **_kw: None),
+                    lbl_path_a=types.SimpleNamespace(cget=lambda _k: "", config=lambda **_kw: None),
+                    lbl_path_b=types.SimpleNamespace(cget=lambda _k: "", config=lambda **_kw: None),
+                    lbl_path_gen=types.SimpleNamespace(cget=lambda _k: "", config=lambda **_kw: None),
+                    restore_done_count=0,
+                    daily_restore_count=0,
+                    daily_restore_date="2026-12-14",
+                    hourly_restore_stats=BB_RB.HourlyRestoreStats("2026-12-14", {}),
+                    _update_restore_counter=lambda: None,
+                    _on_store_switch=lambda: None,
+                    _apply_extra_tabs_visibility=lambda: None,
+                )
+                BB_RB.App._save_settings_from_ui(save_app)
+                saved = json.loads(temp_settings.read_text(encoding="utf-8"))
+                self.assertTrue(saved["autoActivateIos27"])
+
+                save_app.var_auto_activate_ios27.set(False)
+                BB_RB.App._apply_settings_to_ui(save_app, saved)
+                self.assertTrue(save_app.var_auto_activate_ios27.get())
 
 
 if __name__ == "__main__":

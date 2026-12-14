@@ -24,10 +24,11 @@ TIKTOOL PRO V4 (`BB_RB.py`) is a Windows Tkinter/ttk desktop application for man
 - **Available Devices for Batch Operations**: always filter target devices via `self._available_udids()` instead of iterating `self.rows.keys()` directly, so rebooting devices (in `reboot_tracker.is_waiting()`) and absent devices (`_reboot_hidden_cards`) are excluded.
 - **Resetting Counters**:
   - Clicking the refresh button beside the transfer counters resets `restore_done_count = 0`, syncs to `settings.json`, and refreshes the labels.
-- **WebClip + Block Update + Activate after Restore** (`autoWebclipAfterRestore` & `autoBlockUpdateAfterRestore`, both default off):
-  - Restore panel checkboxes `Tạo Web App + Activate sau Restore` and `Chặn Update iOS + Activate sau Restore` work independently or combined. Turning on either forces the Auto Activate path (`auto_activate = auto_activate or auto_webclip or auto_block_update`) and passes the options down `_restore_worker` → `_queue_auto_activate` → `_run_auto_activate_batch` → `_auto_activate_launch`.
-  - Operation order per device: `restore` → `auto_activate` → [`webclip` if enabled] → [`block_update` if enabled] → `activate`. A failed profile push is logged but subsequent profile/activation steps still run.
-  - `start_restore_all` refuses to start when `autoWebclipAfterRestore` is on and `customWebclipLink` is empty, or when `autoBlockUpdateAfterRestore` is on and `NOOTA_tvOS26_signed.mobileconfig` is missing.
+- **WebClip + Activate after Restore** (`autoWebclipAfterRestore`, default off):
+  - Restore panel checkbox `Tạo Web App + Activate sau Restore` forces the Auto Activate path (`auto_activate = auto_activate or auto_webclip`) and passes `webclips` down `_restore_worker` → `_queue_auto_activate` → `_run_auto_activate_batch` → `_auto_activate_launch`.
+  - Operation order per device: `restore` → `auto_activate` → [`webclip` if enabled] → `activate`. A failed profile push is logged but subsequent activation steps still run.
+  - `start_restore_all` refuses to start when `autoWebclipAfterRestore` is on and `customWebclipLink` is empty.
+  - Post-restore `Chặn Update iOS + Activate sau Restore` (`autoBlockUpdateAfterRestore`, `chk_auto_block_update`) was removed and legacy `autoBlockUpdateAfterRestore` is stripped by `_save_settings_from_ui`; top-bar manual `Chặn Update iOS` / `Gỡ Chặn Update` remain untouched.
 
 ## Performance Card (Updated 2026-10-18)
 
@@ -44,4 +45,5 @@ TIKTOOL PRO V4 (`BB_RB.py`) is a Windows Tkinter/ttk desktop application for man
 
 ## iOS 27+ Manual Batch Set-Language (Updated 2026-12-14)
 - **Manual Batch Set-Language (`Đổi lệnh`)**: `btn_set_lang_ios27` (`↻ Đổi lệnh iOS 27 (N)`) in `frame_log_head` calls `batch_set_lang_ios27`, running `ios.exe lang` (locale/lang from `var_lang_locale`) ONLY on idle iOS 27+ devices (`_idle_ios27_udids_unlocked`) to reload SpringBoard in ~2–3s and restore hidden TikTok icons without rebooting.
+- **Auto Activate iOS 27+ Only (`Tự Activate iOS 27`)**: `chk_auto_activate_ios27` (`autoActivateIos27`, default off) in `frame_ios27_ctrl` enables per-device Auto Activate after Restore only for iOS 27+ devices (`App._is_ios27_device`) inside `_execute_confirmed_restore`, leaving iOS 26 devices in the same batch to skip Batch Activate and boot straight to Home.
 - **Post-Restore Auto Set-Language Removed**: `chk_auto_set_lang_ios27` (`Tự Đổi lệnh iOS 27`), `autoSetLangIos27`, and `_run_post_restore_ios27_set_lang_batch` were removed; legacy `autoSetLangIos27` and `autoRebootIos27` keys are stripped on `_save_settings_from_ui`. Top-bar `Khởi Động Lại` (`batch_reboot_all`) remains untouched.

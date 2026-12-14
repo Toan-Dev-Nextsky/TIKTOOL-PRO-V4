@@ -249,7 +249,7 @@ DEFAULT_SETTINGS = {
     "setLangAfterActive": True,           # Đặt ngôn ngữ tự động sau khi Batch Activate
     "autoActivateAfterRestore": True,      # Tự động Activate ngay sau khi Restore xong
     "autoWebclipAfterRestore": False,      # Tự tạo Web App rồi Activate sau khi Restore xong
-    "autoBlockUpdateAfterRestore": False,  # Tự gửi Chặn Update iOS rồi Activate sau khi Restore xong
+    "autoActivateIos27": False,            # Chỉ tự động Batch Activate sau Restore cho máy iOS 27+
     "active": "A",                        # Kho nguồn mặc định: "A" (A->B) hoặc "B" (B->A)
     "customWebclipLink": "",                      # Để trống, người dùng tự nhập link
     "customWebclipLink2": "",
@@ -1521,7 +1521,7 @@ class App(tk.Tk):
         self.var_set_lang_after_active = tk.BooleanVar(value=DEFAULT_SETTINGS["setLangAfterActive"])
         self.var_auto_activate_after_restore = tk.BooleanVar(value=DEFAULT_SETTINGS["autoActivateAfterRestore"])
         self.var_auto_webclip_after_restore = tk.BooleanVar(value=DEFAULT_SETTINGS["autoWebclipAfterRestore"])
-        self.var_auto_block_update_after_restore = tk.BooleanVar(value=DEFAULT_SETTINGS["autoBlockUpdateAfterRestore"])
+        self.var_auto_activate_ios27 = tk.BooleanVar(value=DEFAULT_SETTINGS["autoActivateIos27"])
         self.var_active_store = tk.StringVar(value="A")  # Kho nguồn: A hoặc B
         self.var_custom_webclip_link = tk.StringVar(value=DEFAULT_SETTINGS["customWebclipLink"])
         self.var_custom_webclip_link2 = tk.StringVar(value=DEFAULT_SETTINGS["customWebclipLink2"])
@@ -2240,7 +2240,7 @@ class App(tk.Tk):
         )
         self.lbl_log_dev_info.pack(side="left", padx=(5, 0))
 
-        # Cột phải thanh tiêu đề log: Dọn máy đỏ + Checkbox Tự Reboot iOS 27 + Nút Reboot nhanh thủ công
+        # Cột phải thanh tiêu đề log: Dọn máy đỏ + Checkbox Tự Activate iOS 27 + Nút Đổi lệnh iOS 27 thủ công
         frame_ios27_ctrl = tk.Frame(frame_log_head, bg=COLOR_PANEL_BG)
         frame_ios27_ctrl.grid(row=0, column=2, sticky="e", padx=8, pady=1)
 
@@ -2265,6 +2265,21 @@ class App(tk.Tk):
             command=self.batch_clean_heavy_devices,
         )
         self.btn_clean_heavy.pack(side="left", padx=(0, 6))
+
+        self.chk_auto_activate_ios27 = tk.Checkbutton(
+            frame_ios27_ctrl,
+            text="Tự Activate iOS 27",
+            font=("Segoe UI", 8, "bold"),
+            fg=COLOR_IOS_27_ACCENT,
+            bg=COLOR_PANEL_BG,
+            selectcolor=COLOR_KHO_INNER,
+            activebackground=COLOR_PANEL_BG,
+            activeforeground=COLOR_IOS_27_ACCENT,
+            variable=self.var_auto_activate_ios27,
+            command=self._save_settings_from_ui,
+            cursor="hand2",
+        )
+        self.chk_auto_activate_ios27.pack(side="left", padx=(0, 6))
 
         self._set_lang_ios27_state = (False, 0)
         self.btn_set_lang_ios27 = tk.Button(
@@ -3054,6 +3069,16 @@ class App(tk.Tk):
         if udid in getattr(self, "_reboot_hidden_cards", ()):
             return "reboot"
         return None
+
+    def _is_ios27_device(self, udid):
+        """Trả về True nếu thiết bị đang chạy iOS 27+ (dựa vào card hoặc info_cache)."""
+        card = getattr(self, "rows", {}).get(udid)
+        info = getattr(card, "info", None) or {}
+        ios_str = str(info.get("ios", "") or "")
+        if not ios_str:
+            cached = getattr(self, "info_cache", {}).get(udid) or {}
+            ios_str = str(cached.get("ios", "") or "")
+        return parse_ios_ver(ios_str)[0] >= 27
 
     def _idle_ios27_udids_unlocked(self, now=None):
         """Trả về danh sách UDID đang chạy iOS 27+ và hoàn toàn nhàn rỗi."""
@@ -4419,20 +4444,6 @@ class App(tk.Tk):
         )
         self.chk_auto_webclip.pack(side="left", padx=(10, 0))
 
-        self.chk_auto_block_update = tk.Checkbutton(
-            box_opt,
-            text=f"{Icons.SHIELD}  Chặn Update iOS + Activate sau Restore",
-            font=("Segoe UI", 8, "bold"),
-            fg=COLOR_CYAN_ACCENT,
-            bg=COLOR_KHO_BG,
-            selectcolor=COLOR_KHO_INNER,
-            activebackground=COLOR_KHO_BG,
-            activeforeground=COLOR_CYAN_ACCENT,
-            variable=self.var_auto_block_update_after_restore,
-            command=self._save_settings_from_ui
-        )
-        self.chk_auto_block_update.pack(side="left", padx=(10, 0))
-
         # BỘ ĐẾM RESTORE THÀNH CÔNG
         self.box_restore_pill = tk.Frame(box_opt, bg=COLOR_EMERALD_BG, highlightbackground=COLOR_EMERALD_MAIN, highlightthickness=1)
         self.box_restore_pill.pack(side="right", padx=2)
@@ -4610,8 +4621,8 @@ class App(tk.Tk):
             if "setLangAfterActive" in data: self.var_set_lang_after_active.set(bool(data["setLangAfterActive"]))
             if "autoActivateAfterRestore" in data: self.var_auto_activate_after_restore.set(bool(data["autoActivateAfterRestore"]))
             if "autoWebclipAfterRestore" in data: self.var_auto_webclip_after_restore.set(bool(data["autoWebclipAfterRestore"]))
-            if "autoBlockUpdateAfterRestore" in data and hasattr(self, "var_auto_block_update_after_restore"):
-                self.var_auto_block_update_after_restore.set(bool(data["autoBlockUpdateAfterRestore"]))
+            if "autoActivateIos27" in data and hasattr(self, "var_auto_activate_ios27"):
+                self.var_auto_activate_ios27.set(bool(data["autoActivateIos27"]))
             if "active" in data and data["active"] in ("A", "B"): self.var_active_store.set(data["active"])
             if "showBackupIpaTabs" in data:
                 new_show_extra = bool(data["showBackupIpaTabs"])
@@ -4687,8 +4698,9 @@ class App(tk.Tk):
             data["setLangAfterActive"] = self.var_set_lang_after_active.get()
             data["autoActivateAfterRestore"] = self.var_auto_activate_after_restore.get()
             data["autoWebclipAfterRestore"] = self.var_auto_webclip_after_restore.get()
-            if hasattr(self, "var_auto_block_update_after_restore"):
-                data["autoBlockUpdateAfterRestore"] = self.var_auto_block_update_after_restore.get()
+            if hasattr(self, "var_auto_activate_ios27"):
+                data["autoActivateIos27"] = bool(self.var_auto_activate_ios27.get())
+            data.pop("autoBlockUpdateAfterRestore", None)
             data.pop("autoSetLangIos27", None)
             data.pop("autoRebootIos27", None)
             data["active"] = self.var_active_store.get()
@@ -5284,13 +5296,13 @@ class App(tk.Tk):
 
         auto_activate = bool(self.var_auto_activate_after_restore.get())
         auto_webclip = bool(getattr(self, "var_auto_webclip_after_restore", None) and self.var_auto_webclip_after_restore.get())
-        auto_block_update = bool(getattr(self, "var_auto_block_update_after_restore", None) and self.var_auto_block_update_after_restore.get())
+        auto_activate_ios27 = bool(getattr(self, "var_auto_activate_ios27", None) and self.var_auto_activate_ios27.get())
         webclips = self._custom_webclips() if auto_webclip else ()
         if auto_webclip and not webclips:
             messagebox.showwarning("THIẾU LINK WEB APP", "Vui lòng nhập ít nhất một link Web App trước khi Restore.")
             return
-        # Tạo Web App hoặc Chặn Update sau Restore đều cần chờ máy reboot xong rồi mới Activate.
-        auto_activate = auto_activate or auto_webclip or auto_block_update
+        # Tạo Web App sau Restore cần chờ máy reboot xong rồi mới Activate.
+        auto_activate = auto_activate or auto_webclip
         set_language = bool(self.var_set_lang_after_active.get())
         language_preset = self.var_lang_locale.get()
         self.btn_run_conf.config(state="disabled", bg="#94A3B8")
@@ -5307,12 +5319,13 @@ class App(tk.Tk):
             self.active_restores.update(udid for udid, _ in jobs)
         self.log("SYSTEM", f"Restore {len(jobs)} máy: hoãn reboot đến khi toàn bộ lệnh restore trong đợt kết thúc.")
         for target_udid, bk_path in jobs:
+            dev_auto_activate = auto_activate or (auto_activate_ios27 and App._is_ios27_device(self, target_udid))
             try:
                 threading.Thread(
                     target=self._restore_worker,
                     args=(
-                        target_udid, bk_path, target_root, src_label, auto_activate,
-                        set_language, language_preset, True, restore_batch, webclips, auto_block_update,
+                        target_udid, bk_path, target_root, src_label, dev_auto_activate,
+                        set_language, language_preset, True, restore_batch, webclips,
                     ),
                     daemon=True,
                 ).start()
@@ -5548,14 +5561,6 @@ class App(tk.Tk):
             )
             return
 
-        if getattr(self, "var_auto_block_update_after_restore", None) and self.var_auto_block_update_after_restore.get():
-            if not self._get_noota_profile_path():
-                messagebox.showerror(
-                    "THIẾU FILE CHẶN UPDATE",
-                    f"Đã bật 'Chặn Update iOS + Activate sau Restore' nhưng không tìm thấy file {NOOTA_PROFILE_FILENAME} trong thư mục ứng dụng.",
-                )
-                return
-
         all_bks = list_valid_backups(source_root)
         if not all_bks:
             invalid_details = []
@@ -5674,7 +5679,7 @@ class App(tk.Tk):
 
     def _restore_worker(self, target_udid, backup_folder_full, target_after_restore, source_store="A",
                         auto_activate=False, set_language=False, language_preset=None,
-                        operation_reserved=False, restore_batch=None, webclips=(), auto_block_update=False):
+                        operation_reserved=False, restore_batch=None, webclips=()):
         with self.lock:
             self.active_restores.add(target_udid)
             active_count = len(self.active_restores)
@@ -5819,16 +5824,10 @@ class App(tk.Tk):
                         )
                         if transitioned:
                             self._queue_auto_activate(
-                                target_udid, set_language, language_preset, transitioned,
-                                webclips, auto_block_update,
+                                target_udid, set_language, language_preset, transitioned, webclips,
                             )
-                            steps_desc = []
                             if webclips:
-                                steps_desc.append(f"gửi {len(webclips)} Web App")
-                            if auto_block_update:
-                                steps_desc.append("gửi Chặn Update iOS")
-                            if steps_desc:
-                                self.log(target_udid, f"⚡ Đã đưa vào hàng chờ: {' + '.join(steps_desc)} rồi Activate sau khi máy reboot xong.")
+                                self.log(target_udid, f"⚡ Đã đưa vào hàng chờ: gửi {len(webclips)} Web App rồi Activate sau khi máy reboot xong.")
                             else:
                                 self.log(target_udid, "⚡ Đã đưa vào hàng chờ Auto Activate của cả đợt Restore.")
                         else:
@@ -5945,13 +5944,13 @@ class App(tk.Tk):
             pass
 
     def _queue_auto_activate(self, udid, set_language, language_preset, operation_reserved,
-                             webclips=(), auto_block_update=False):
+                             webclips=()):
         """Giữ máy đã restore trong hàng chờ cho Auto Activate theo cả đợt."""
         with self.lock:
             if any(job[0] == udid for job in self.auto_activate_queue):
                 return False
             self.auto_activate_queue.append(
-                (udid, set_language, language_preset, operation_reserved, webclips, auto_block_update)
+                (udid, set_language, language_preset, operation_reserved, webclips)
             )
             return True
 
@@ -6025,7 +6024,7 @@ class App(tk.Tk):
             self._start_auto_activate_batch_if_ready()
 
     def _auto_activate_launch(self, udid, set_language, language_preset, operation_reserved,
-                              webclips=(), auto_block_update=False):
+                              webclips=()):
         """Chờ lockdownd và xác thực lại pairing trước khi chạy pipeline Batch Activate.
 
         Sau Restore + reboot, pairing record cũ có thể bị ghi đè và lockdownd chưa
@@ -6051,9 +6050,9 @@ class App(tk.Tk):
         current_op = "auto_activate"
         pre_activated = False
 
-        # Khi có gửi profile (Web App / Chặn Update), chạy Giai đoạn 1 (ideviceactivation)
+        # Khi có gửi profile Web App, chạy Giai đoạn 1 (ideviceactivation)
         # trước để gối đầu ~6-8s với thời gian iOS khởi tạo dịch vụ MCInstall/profiled.
-        if webclips or auto_block_update:
+        if webclips:
             stage1_runner = getattr(self, "_run_activate_stage1", None)
             idevact = which_tool("ideviceactivation") if stage1_runner is not None else None
             if stage1_runner is not None and idevact:
@@ -6086,28 +6085,6 @@ class App(tk.Tk):
                 self.log(udid, f"✓ Đã gửi {len(webclips)} Web App trước khi Activate.")
             else:
                 self.log(udid, "⚠️ Gửi Web App sau Restore thất bại; vẫn tiếp tục các bước sau. Có thể gửi lại thủ công.", is_err=True)
-
-        if auto_block_update:
-            if operation_reserved and not self.operations.transition(
-                udid, current_op, "block_update"
-            ):
-                self.log(
-                    udid,
-                    "Không thể gửi Chặn Update sau Restore: trạng thái thiết bị đã thay đổi.",
-                    is_err=True,
-                )
-                return False
-            current_op = "block_update"
-
-            self._update_card_step(udid, "Gửi Chặn Update iOS...")
-            get_noota = getattr(self, "_get_noota_profile_path", lambda: App._get_noota_profile_path(self))
-            noota_path = get_noota()
-            if not noota_path:
-                self.log(udid, f"⚠️ Không tìm thấy {NOOTA_PROFILE_FILENAME}; bỏ qua Chặn Update và tiếp tục Activate.", is_err=True)
-            elif self._block_update_single(udid, noota_path, _fixed_ios_exe()):
-                self.log(udid, "✓ Đã gửi profile Chặn Update iOS trước khi Activate.")
-            else:
-                self.log(udid, "⚠️ Gửi profile Chặn Update sau Restore thất bại; vẫn tiếp tục Activate. Có thể gửi lại thủ công sau.", is_err=True)
 
         if operation_reserved and not self.operations.transition(
             udid, current_op, "activate"
