@@ -24,10 +24,9 @@ TIKTOOL PRO V4 (`BB_RB.py`) is a Windows Tkinter/ttk desktop application for man
 - **Available Devices for Batch Operations**: always filter target devices via `self._available_udids()` instead of iterating `self.rows.keys()` directly, so rebooting devices (in `reboot_tracker.is_waiting()`) and absent devices (`_reboot_hidden_cards`) are excluded.
 - **Resetting Counters**:
   - Clicking the refresh button beside the transfer counters resets `restore_done_count = 0`, syncs to `settings.json`, and refreshes the labels.
-- **WebClip + Activate after Restore** (`autoWebclipAfterRestore`, default off):
-  - Restore panel checkbox `Tạo Web App + Activate sau Restore` forces the Auto Activate path (`auto_activate = auto_activate or auto_webclip`) and passes `webclips` down `_restore_worker` → `_queue_auto_activate` → `_run_auto_activate_batch` → `_auto_activate_launch`.
-  - Operation order per device: `restore` → `auto_activate` → [`webclip` if enabled] → `activate`. A failed profile push is logged but subsequent activation steps still run.
-  - `start_restore_all` refuses to start when `autoWebclipAfterRestore` is on and `customWebclipLink` is empty.
+- **WebClip Injection on Restore** (`autoWebclipAfterRestore`, `customWebclipLink`, `customWebclipLink2`):
+  - Restore panel checkbox `Tạo Web App khi Restore` does NOT force Batch Activate. Instead, `_execute_confirmed_restore` passes `webclips` (up to 2 links from `Link 1` / `Link 2`) to `_restore_worker`, which calls `tiktool_core.inject_webclips_into_backup` right after `prepare_restore_in_place` to write `HomeDomain/Library/WebClips/25D6C092087144F0ABA4B289C26E1C38.webclip` & `25D6C092087144F0ABA4B289C26E1C39.webclip` (`Info.plist` + `icon.png`), update `Manifest.db` (`Size` + SHA-1 `Digest`), and register them in `IconState.plist` so iOS 26 devices boot straight to Home with both Web App icons installed (zero Batch Activate, zero manual Install tap).
+  - `start_restore_all` refuses to start when `autoWebclipAfterRestore` is on and `customWebclipLink`/`customWebclipLink2` are both empty.
   - Post-restore `Chặn Update iOS + Activate sau Restore` (`autoBlockUpdateAfterRestore`, `chk_auto_block_update`) was removed and legacy `autoBlockUpdateAfterRestore` is stripped by `_save_settings_from_ui`; top-bar manual `Chặn Update iOS` / `Gỡ Chặn Update` remain untouched.
 
 ## Performance Card (Updated 2026-10-18)

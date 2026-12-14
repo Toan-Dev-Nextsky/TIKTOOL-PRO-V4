@@ -3163,6 +3163,48 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             app._start_auto_activate_batch_if_ready.assert_called_once()
             self.assertEqual({"u27": "auto_activate"}, app.operations.snapshot())
 
+    def test_auto_webclip_injects_without_forcing_auto_activate(self):
+        """Bật Tạo Web App khi Restore truyền webclips cho _restore_worker mà không ép auto_activate=True trên iOS 26."""
+        recorded = []
+        app = types.SimpleNamespace(
+            active_restores=set(),
+            lock=threading.Lock(),
+            operations=BB_RB.OperationRegistry(),
+            rows={"u26": types.SimpleNamespace(info={"ios": "26.6.1"})},
+            info_cache={},
+            pending_restore_map=[("u26", "C:/bk1")],
+            var_active_store=_Value("A"),
+            var_auto_activate_after_restore=_Value(False),
+            var_auto_webclip_after_restore=_Value(True),
+            var_auto_activate_ios27=_Value(False),
+            var_set_lang_after_active=_Value(True),
+            var_lang_locale=_Value("ja_JP|ja"),
+            var_custom_webclip_link=_Value("https://linkm.site/"),
+            var_custom_webclip_link2=_Value("https://sms.ghichu.dev/"),
+            lbl_path_a=types.SimpleNamespace(cget=lambda _k: "C:/A"),
+            lbl_path_b=types.SimpleNamespace(cget=lambda _k: "C:/B"),
+            btn_run_conf=types.SimpleNamespace(config=lambda **_kw: None),
+            btn_cancel_conf=types.SimpleNamespace(config=lambda **_kw: None),
+            log=lambda *_a, **_kw: None,
+            after=lambda *_a, **_kw: None,
+            _hide_confirm_frame=lambda: None,
+            _restore_worker=lambda udid, _bk, _dst, _src, auto_act, _sl, _lp, _or, _rb, webclips: recorded.append(
+                (udid, auto_act, webclips)
+            ),
+        )
+        app._begin_operation = lambda u, k: app.operations.begin(u, k)
+        app._custom_webclips = lambda: BB_RB.App._custom_webclips(app)
+
+        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
+            BB_RB.threading, "Thread", _ImmediateThread
+        ):
+            BB_RB.App._execute_confirmed_restore(app)
+
+        self.assertEqual(
+            [("u26", False, (("LINKM.SITE", "https://linkm.site/"), ("SMS.GHICHU.DEV", "https://sms.ghichu.dev/")))],
+            recorded,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

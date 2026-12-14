@@ -13,11 +13,14 @@ import platform
 import plistlib
 import re
 import shutil
+import sqlite3
+import struct
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
+import zlib
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -844,3 +847,369 @@ def transfer_backup_immutable(source: str, destination_root: str) -> str:
         raise
     finally:
         cleanup_owned_job(job_root, missing_ok=True)
+
+
+WEBCLIP_SLOT_UUIDS = (
+    "25D6C092087144F0ABA4B289C26E1C38",
+    "25D6C092087144F0ABA4B289C26E1C39",
+)
+_WEBCLIP_COLORS = (
+    (14, 165, 233),
+    (16, 185, 129),
+)
+
+
+def _backup_file_id(domain: str, rel_path: str) -> str:
+    return hashlib.sha1(f"{domain}-{rel_path}".encode("utf-8")).hexdigest()
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    body = chunk_type + data
+    return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+
+def _make_solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    row = b"\x00" + (bytes(rgb) * width)
+    idat = zlib.compress(row * height, level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _make_mbfile_blob(
+    rel_path: str,
+    *,
+    is_dir: bool,
+    data: bytes = b"",
+    inode: int = 94100,
+    now_ts: int | None = None,
+) -> bytes:
+    ts = int(now_ts if now_ts is not None else time.time())
+    if is_dir:
+        objects: list[object] = [
+            "$null",
+            {
+                "LastModified": ts,
+                "Flags": 0,
+                "GroupID": 501,
+                "$class": plistlib.UID(3),
+                "LastStatusChange": ts,
+                "RelativePath": plistlib.UID(2),
+                "Birth": ts,
+                "Size": 0,
+                "InodeNumber": int(inode),
+                "Mode": 16877,
+                "UserID": 501,
+                "ProtectionClass": 0,
+            },
+            rel_path,
+            {"$classname": "MBFile", "$classes": ["MBFile", "NSObject"]},
+        ]
+    else:
+        digest = hashlib.sha1(data).digest()
+        objects = [
+            "$null",
+            {
+                "LastModified": ts,
+                "Flags": 0,
+                "GroupID": 501,
+                "$class": plistlib.UID(4),
+                "LastStatusChange": ts,
+                "RelativePath": plistlib.UID(2),
+                "Birth": ts,
+                "Size": len(data),
+                "InodeNumber": int(inode),
+                "Mode": 33188,
+                "UserID": 501,
+                "Digest": plistlib.UID(3),
+                "ProtectionClass": 4,
+            },
+            rel_path,
+            digest,
+            {"$classname": "MBFile", "$classes": ["MBFile", "NSObject"]},
+        ]
+    archiver = {
+        "$version": 100000,
+        "$archiver": "NSKeyedArchiver",
+        "$top": {"root": plistlib.UID(1)},
+        "$objects": objects,
+    }
+    return plistlib.dumps(archiver, fmt=plistlib.FMT_BINARY)
+
+
+def _update_existing_file_blob(old_blob: bytes, rel_path: str, data: bytes, now_ts: int) -> bytes:
+    digest = hashlib.sha1(data).digest()
+    try:
+        archiver = plistlib.loads(old_blob)
+        objects = archiver.get("$objects")
+        if isinstance(objects, list) and len(objects) > 1 and isinstance(objects[1], dict):
+            meta = objects[1]
+            meta["Size"] = len(data)
+            meta["LastModified"] = now_ts
+            meta["LastStatusChange"] = now_ts
+            d_uid = meta.get("Digest")
+            if isinstance(d_uid, plistlib.UID) and 0 <= d_uid.data < len(objects):
+                objects[d_uid.data] = digest
+            else:
+                objects.append(digest)
+                meta["Digest"] = plistlib.UID(len(objects) - 1)
+            return plistlib.dumps(archiver, fmt=plistlib.FMT_BINARY)
+    except Exception:
+        pass
+    return _make_mbfile_blob(rel_path, is_dir=False, data=data, now_ts=now_ts)
+
+
+def _write_backup_blob(backup_dir: Path, file_id: str, data: bytes) -> None:
+    sub_dir = backup_dir / file_id[:2]
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    target = sub_dir / file_id
+    fd, tmp_name = tempfile.mkstemp(prefix=".wc_tmp_", dir=str(sub_dir))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_name, target)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.remove(tmp_name)
+        raise
+
+
+def _upsert_manifest_row(
+    conn: sqlite3.Connection,
+    file_id: str,
+    domain: str,
+    rel_path: str,
+    flags: int,
+    blob_bytes: bytes,
+) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO Files (fileID, domain, relativePath, flags, file) VALUES (?, ?, ?, ?, ?)",
+        (file_id, domain, rel_path, flags, sqlite3.Binary(blob_bytes)),
+    )
+
+
+def _update_icon_state(
+    istate: object,
+    active_uuids: list[str],
+    remove_uuids: list[str],
+) -> tuple[object, bool]:
+    if not isinstance(istate, dict):
+        return istate, False
+    icon_lists = istate.get("iconLists")
+    if not isinstance(icon_lists, list) or not icon_lists:
+        return istate, False
+
+    changed = False
+    remove_set = set(remove_uuids)
+    present: set[str] = set()
+    anchor_loc: tuple[int, int] | None = None
+    tiktok_loc: tuple[int, int] | None = None
+
+    for page_idx, page in enumerate(icon_lists):
+        if not isinstance(page, list):
+            continue
+        if remove_set:
+            new_page = [item for item in page if not (isinstance(item, str) and item in remove_set)]
+            if len(new_page) != len(page):
+                page[:] = new_page
+                changed = True
+        for item_idx, item in enumerate(page):
+            if not isinstance(item, str):
+                continue
+            if item in active_uuids:
+                present.add(item)
+            if anchor_loc is None and item == WEBCLIP_SLOT_UUIDS[0]:
+                anchor_loc = (page_idx, item_idx)
+            if tiktok_loc is None and item == "com.ss.iphone.ugc.tiktok.lite":
+                tiktok_loc = (page_idx, item_idx)
+
+    for clip_uuid in active_uuids:
+        if clip_uuid in present:
+            continue
+        if anchor_loc is not None:
+            p_idx, i_idx = anchor_loc
+            icon_lists[p_idx].insert(i_idx + 1, clip_uuid)
+            anchor_loc = (p_idx, i_idx + 1)
+        elif tiktok_loc is not None:
+            p_idx, i_idx = tiktok_loc
+            icon_lists[p_idx].insert(i_idx + 1, clip_uuid)
+            tiktok_loc = (p_idx, i_idx + 1)
+        else:
+            last_page = icon_lists[-1]
+            if isinstance(last_page, list):
+                last_page.append(clip_uuid)
+        present.add(clip_uuid)
+        changed = True
+
+    return istate, changed
+
+
+def inject_webclips_into_backup(
+    backup_dir: str | Path,
+    webclips,
+) -> list[tuple[str, str]]:
+    """Inject 1-2 dynamic WebClip icons directly into a backup before idevicebackup2 restore."""
+    items: list[tuple[str, str]] = []
+    for entry in webclips or ():
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            continue
+        label = str(entry[0] or "").strip()
+        url = str(entry[1] or "").strip()
+        if label and url:
+            items.append((label, url))
+        if len(items) >= len(WEBCLIP_SLOT_UUIDS):
+            break
+    if not items:
+        return []
+
+    bk = Path(backup_dir)
+    manifest_db = bk / "Manifest.db"
+    if not manifest_db.is_file():
+        raise FileNotFoundError(f"Thiếu Manifest.db trong {bk}")
+
+    now_ts = int(time.time())
+    conn = sqlite3.connect(str(manifest_db))
+    try:
+        wc_parent_rel = "Library/WebClips"
+        wc_parent_fid = _backup_file_id("HomeDomain", wc_parent_rel)
+        existing_parent = conn.execute(
+            "SELECT 1 FROM Files WHERE fileID = ? AND domain = 'HomeDomain'",
+            (wc_parent_fid,),
+        ).fetchone()
+        if not existing_parent:
+            _upsert_manifest_row(
+                conn,
+                wc_parent_fid,
+                "HomeDomain",
+                wc_parent_rel,
+                2,
+                _make_mbfile_blob(wc_parent_rel, is_dir=True, inode=94050, now_ts=now_ts),
+            )
+
+        base_inode = 94200
+        active_uuids: list[str] = []
+        for idx, (label, url) in enumerate(items):
+            clip_uuid = WEBCLIP_SLOT_UUIDS[idx]
+            active_uuids.append(clip_uuid)
+            clip_dir_rel = f"Library/WebClips/{clip_uuid}.webclip"
+            clip_dir_fid = _backup_file_id("HomeDomain", clip_dir_rel)
+            _upsert_manifest_row(
+                conn,
+                clip_dir_fid,
+                "HomeDomain",
+                clip_dir_rel,
+                2,
+                _make_mbfile_blob(clip_dir_rel, is_dir=True, inode=base_inode + idx * 10, now_ts=now_ts),
+            )
+
+            info_rel = f"{clip_dir_rel}/Info.plist"
+            info_fid = _backup_file_id("HomeDomain", info_rel)
+            info_payload = {
+                "ApplicationBundleVersion": 1,
+                "ClassicMode": False,
+                "ConfigurationIsManaged": False,
+                "ContentMode": "UIWebClipContentModeRecommended",
+                "Eligibility": 0,
+                "FullScreen": False,
+                "IconIsPrecomposed": True,
+                "IconIsScreenShotBased": False,
+                "IgnoreManifestScope": True,
+                "IsAppClip": False,
+                "Orientations": 0,
+                "PlaceholderBundleIdentifier": f"com.apple.WebKit.PushBundle.{clip_uuid}",
+                "ScenelessBackgroundLaunch": False,
+                "Title": label,
+                "TrustedClientBundleIdentifiers": ["com.apple.mobilesafari"],
+                "URL": url,
+                "WebClipStatusBarStyle": "UIWebClipStatusBarStyleDefault",
+            }
+            info_bytes = plistlib.dumps(info_payload, fmt=plistlib.FMT_BINARY)
+            _write_backup_blob(bk, info_fid, info_bytes)
+            existing_info = conn.execute(
+                "SELECT file FROM Files WHERE fileID = ? AND domain = 'HomeDomain'",
+                (info_fid,),
+            ).fetchone()
+            info_blob = (
+                _update_existing_file_blob(existing_info[0], info_rel, info_bytes, now_ts)
+                if existing_info and existing_info[0]
+                else _make_mbfile_blob(info_rel, is_dir=False, data=info_bytes, inode=base_inode + idx * 10 + 1, now_ts=now_ts)
+            )
+            _upsert_manifest_row(conn, info_fid, "HomeDomain", info_rel, 1, info_blob)
+
+            icon_rel = f"{clip_dir_rel}/icon.png"
+            icon_fid = _backup_file_id("HomeDomain", icon_rel)
+            icon_disk = bk / icon_fid[:2] / icon_fid
+            if icon_disk.is_file():
+                icon_bytes = icon_disk.read_bytes()
+            else:
+                icon_bytes = _make_solid_png(120, 120, _WEBCLIP_COLORS[idx % len(_WEBCLIP_COLORS)])
+                _write_backup_blob(bk, icon_fid, icon_bytes)
+            existing_icon = conn.execute(
+                "SELECT file FROM Files WHERE fileID = ? AND domain = 'HomeDomain'",
+                (icon_fid,),
+            ).fetchone()
+            if not (existing_icon and existing_icon[0] and icon_disk.is_file()):
+                icon_blob = _make_mbfile_blob(
+                    icon_rel, is_dir=False, data=icon_bytes, inode=base_inode + idx * 10 + 2, now_ts=now_ts
+                )
+                _upsert_manifest_row(conn, icon_fid, "HomeDomain", icon_rel, 1, icon_blob)
+
+        unused_uuids = list(WEBCLIP_SLOT_UUIDS[len(items) :])
+        for stale_uuid in unused_uuids:
+            prefix = f"Library/WebClips/{stale_uuid}.webclip"
+            stale_rows = conn.execute(
+                "SELECT fileID FROM Files WHERE domain = 'HomeDomain' AND (relativePath = ? OR relativePath LIKE ?)",
+                (prefix, f"{prefix}/%"),
+            ).fetchall()
+            for (stale_fid,) in stale_rows:
+                stale_fp = bk / stale_fid[:2] / stale_fid
+                if stale_fp.is_file():
+                    try:
+                        stale_fp.unlink()
+                    except OSError:
+                        pass
+            conn.execute(
+                "DELETE FROM Files WHERE domain = 'HomeDomain' AND (relativePath = ? OR relativePath LIKE ?)",
+                (prefix, f"{prefix}/%"),
+            )
+
+        istate_rel = "Library/SpringBoard/IconState.plist"
+        istate_row = conn.execute(
+            "SELECT fileID, file FROM Files WHERE domain = 'HomeDomain' AND relativePath = ?",
+            (istate_rel,),
+        ).fetchone()
+        if istate_row:
+            istate_fid, istate_blob = istate_row
+            istate_fp = bk / istate_fid[:2] / istate_fid
+            if istate_fp.is_file():
+                try:
+                    istate_obj = plistlib.loads(istate_fp.read_bytes())
+                    updated_obj, istate_changed = _update_icon_state(istate_obj, active_uuids, unused_uuids)
+                    if istate_changed:
+                        new_istate_bytes = plistlib.dumps(updated_obj, fmt=plistlib.FMT_BINARY)
+                        _write_backup_blob(bk, istate_fid, new_istate_bytes)
+                        new_istate_blob = _update_existing_file_blob(
+                            istate_blob or b"", istate_rel, new_istate_bytes, now_ts
+                        )
+                        _upsert_manifest_row(conn, istate_fid, "HomeDomain", istate_rel, 1, new_istate_blob)
+                except Exception:
+                    pass
+
+        conn.commit()
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.commit()
+    finally:
+        conn.close()
+
+    for suffix in ("-wal", "-shm"):
+        wal_fp = bk / f"Manifest.db{suffix}"
+        if wal_fp.is_file():
+            try:
+                wal_fp.unlink()
+            except OSError:
+                pass
+    return items

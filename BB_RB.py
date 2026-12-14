@@ -26,6 +26,7 @@ from tiktool_core import (
     create_backup_job,
     format_hourly_restore_history,
     hour_window,
+    inject_webclips_into_backup,
     load_concurrency,
     move_restored_backup,
     prepare_restore_in_place,
@@ -4432,7 +4433,7 @@ class App(tk.Tk):
 
         self.chk_auto_webclip = tk.Checkbutton(
             box_opt,
-            text=f"{Icons.GLOBE}  Tạo Web App + Activate sau Restore",
+            text=f"{Icons.GLOBE}  Tạo Web App khi Restore",
             font=("Segoe UI", 8, "bold"),
             fg=COLOR_CYAN_ACCENT,
             bg=COLOR_KHO_BG,
@@ -5301,8 +5302,6 @@ class App(tk.Tk):
         if auto_webclip and not webclips:
             messagebox.showwarning("THIẾU LINK WEB APP", "Vui lòng nhập ít nhất một link Web App trước khi Restore.")
             return
-        # Tạo Web App sau Restore cần chờ máy reboot xong rồi mới Activate.
-        auto_activate = auto_activate or auto_webclip
         set_language = bool(self.var_set_lang_after_active.get())
         language_preset = self.var_lang_locale.get()
         self.btn_run_conf.config(state="disabled", bg="#94A3B8")
@@ -5556,7 +5555,7 @@ class App(tk.Tk):
         if self.var_auto_webclip_after_restore.get() and not self._custom_webclips():
             messagebox.showwarning(
                 "THIẾU LINK WEB APP",
-                "Đã bật 'Tạo Web App + Activate sau Restore'.\n"
+                "Đã bật 'Tạo Web App khi Restore'.\n"
                 "Vui lòng nhập ít nhất một link Web App trước khi Restore.",
             )
             return
@@ -5706,6 +5705,15 @@ class App(tk.Tk):
                 self.log(target_udid, f"Lỗi chuẩn bị bản backup: {e}", is_err=True)
                 return
 
+            if webclips:
+                try:
+                    injected = inject_webclips_into_backup(backup_folder_full, webclips)
+                    if injected:
+                        desc = ", ".join(f"{lbl} -> {url}" for lbl, url in injected)
+                        self.log(target_udid, f"🌐 Đã nhúng {len(injected)} Web App vào phôi trước khi Restore: {desc}")
+                except Exception as e:
+                    self.log(target_udid, f"⚠️ Không nhúng được Web App vào phôi (vẫn tiếp tục Restore): {e}", is_warn=True)
+
             base_dir = os.path.dirname(backup_folder_full)
             src_name = os.path.basename(backup_folder_full)
             cmd = ["idevicebackup2", "-u", target_udid, "-s", src_name, "restore", os.path.normpath(base_dir), "--settings", "--remove"]
@@ -5824,12 +5832,9 @@ class App(tk.Tk):
                         )
                         if transitioned:
                             self._queue_auto_activate(
-                                target_udid, set_language, language_preset, transitioned, webclips,
+                                target_udid, set_language, language_preset, transitioned, (),
                             )
-                            if webclips:
-                                self.log(target_udid, f"⚡ Đã đưa vào hàng chờ: gửi {len(webclips)} Web App rồi Activate sau khi máy reboot xong.")
-                            else:
-                                self.log(target_udid, "⚡ Đã đưa vào hàng chờ Auto Activate của cả đợt Restore.")
+                            self.log(target_udid, "⚡ Đã đưa vào hàng chờ Auto Activate của cả đợt Restore.")
                         else:
                             self.log(target_udid, "Không thể đặt Auto Activate: trạng thái Restore đã thay đổi.", is_err=True)
                     # (Thông báo rút máy sẽ hiện sau khi TẤT CẢ máy trong đợt hoàn tất — xem finally bên dưới)

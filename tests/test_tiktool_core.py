@@ -1,6 +1,8 @@
+import hashlib
 import json
 import os
 import plistlib
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from tiktool_core import (  # noqa: E402
     APP_VERSION,
     LIBIMOBILE_VERSION,
+    WEBCLIP_SLOT_UUIDS,
     OperationRegistry,
     ProcessRunner,
     HourlyRestoreStats,
@@ -26,6 +29,7 @@ from tiktool_core import (  # noqa: E402
     load_concurrency,
     format_hourly_restore_history,
     hour_window,
+    inject_webclips_into_backup,
     make_license_key,
     move_restored_backup,
     normalize_url,
@@ -536,6 +540,86 @@ class ProcessRunnerTests(unittest.TestCase):
         lib_parts = LIBIMOBILE_VERSION.split(".")
         self.assertTrue(len(lib_parts) >= 3)
         self.assertTrue(all(p.isdigit() for p in lib_parts[:3]))
+
+    def test_inject_webclips_into_backup_updates_manifest_and_iconstate(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bk = Path(make_backup(tmpdir, name="1_iPhone", udid="UDID-WC"))
+            (bk / "Manifest.db").unlink(missing_ok=True)
+            conn = sqlite3.connect(str(bk / "Manifest.db"))
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB)"
+                )
+                istate_rel = "Library/SpringBoard/IconState.plist"
+                istate_fid = hashlib.sha1(f"HomeDomain-{istate_rel}".encode("utf-8")).hexdigest()
+                istate_bytes = plistlib.dumps(
+                    {"iconLists": [["com.apple.weather", "com.ss.iphone.ugc.tiktok.lite"]]},
+                    fmt=plistlib.FMT_BINARY,
+                )
+                (bk / istate_fid[:2]).mkdir(parents=True, exist_ok=True)
+                (bk / istate_fid[:2] / istate_fid).write_bytes(istate_bytes)
+                conn.execute(
+                    "INSERT OR REPLACE INTO Files (fileID, domain, relativePath, flags, file) VALUES (?, ?, ?, ?, ?)",
+                    (istate_fid, "HomeDomain", istate_rel, 1, sqlite3.Binary(b"placeholder")),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            clips = [("LINKM.SITE", "https://linkm.site/"), ("SMS.GHICHU.DEV", "https://sms.ghichu.dev/")]
+            injected = inject_webclips_into_backup(bk, clips)
+            self.assertEqual(clips, injected)
+
+            conn = sqlite3.connect(str(bk / "Manifest.db"))
+            try:
+                for idx, (label, url) in enumerate(clips):
+                    uid = WEBCLIP_SLOT_UUIDS[idx]
+                    info_rel = f"Library/WebClips/{uid}.webclip/Info.plist"
+                    info_fid = hashlib.sha1(f"HomeDomain-{info_rel}".encode("utf-8")).hexdigest()
+                    info_fp = bk / info_fid[:2] / info_fid
+                    self.assertTrue(info_fp.is_file())
+                    raw = info_fp.read_bytes()
+                    pl = plistlib.loads(raw)
+                    self.assertEqual(label, pl["Title"])
+                    self.assertEqual(url, pl["URL"])
+
+                    row = conn.execute("SELECT file FROM Files WHERE fileID = ?", (info_fid,)).fetchone()
+                    self.assertIsNotNone(row)
+                    meta = plistlib.loads(row[0])["$objects"][1]
+                    self.assertEqual(len(raw), meta["Size"])
+                    dig_idx = meta["Digest"].data
+                    self.assertEqual(hashlib.sha1(raw).digest(), plistlib.loads(row[0])["$objects"][dig_idx])
+
+                    icon_rel = f"Library/WebClips/{uid}.webclip/icon.png"
+                    icon_fid = hashlib.sha1(f"HomeDomain-{icon_rel}".encode("utf-8")).hexdigest()
+                    icon_fp = bk / icon_fid[:2] / icon_fid
+                    self.assertTrue(icon_fp.is_file())
+                    self.assertTrue(icon_fp.read_bytes().startswith(b"\x89PNG"))
+
+                updated_istate = plistlib.loads((bk / istate_fid[:2] / istate_fid).read_bytes())
+                self.assertIn(WEBCLIP_SLOT_UUIDS[0], updated_istate["iconLists"][0])
+                self.assertIn(WEBCLIP_SLOT_UUIDS[1], updated_istate["iconLists"][0])
+            finally:
+                conn.close()
+
+            # Re-injecting only 1 link must remove slot 2 cleanly from Manifest.db, disk, and IconState.plist
+            inject_webclips_into_backup(bk, [("LINKM.SITE", "https://linkm.site/")])
+            conn = sqlite3.connect(str(bk / "Manifest.db"))
+            try:
+                slot2_rows = conn.execute(
+                    "SELECT COUNT(*) FROM Files WHERE relativePath LIKE ?",
+                    (f"Library/WebClips/{WEBCLIP_SLOT_UUIDS[1]}.webclip%",),
+                ).fetchone()[0]
+                self.assertEqual(0, slot2_rows)
+                slot2_info_fid = hashlib.sha1(
+                    f"HomeDomain-Library/WebClips/{WEBCLIP_SLOT_UUIDS[1]}.webclip/Info.plist".encode("utf-8")
+                ).hexdigest()
+                self.assertFalse((bk / slot2_info_fid[:2] / slot2_info_fid).exists())
+                updated_istate = plistlib.loads((bk / istate_fid[:2] / istate_fid).read_bytes())
+                self.assertIn(WEBCLIP_SLOT_UUIDS[0], updated_istate["iconLists"][0])
+                self.assertNotIn(WEBCLIP_SLOT_UUIDS[1], updated_istate["iconLists"][0])
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":
