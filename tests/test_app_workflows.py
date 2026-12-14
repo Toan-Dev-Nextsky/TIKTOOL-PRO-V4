@@ -9,7 +9,7 @@ import queue
 import json
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -3110,6 +3110,58 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 save_app.var_auto_activate_ios27.set(False)
                 BB_RB.App._apply_settings_to_ui(save_app, saved)
                 self.assertTrue(save_app.var_auto_activate_ios27.get())
+
+    def test_mixed_batch_starts_auto_activate_when_non_activate_device_finishes_last(self):
+        """Nếu máy iOS 26 (auto_activate=False) xong cuối trong lô hỗn hợp, vẫn phải kích hoạt hàng chờ Auto Activate cho iOS 27."""
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp, "A")
+            dest = Path(temp, "B")
+            source.mkdir()
+            backup = make_backup(source)
+            app = types.SimpleNamespace(
+                active_restores={"u26"},
+                lock=threading.Lock(),
+                operations=BB_RB.OperationRegistry(),
+                reboot_tracker=RebootTracker(),
+                auto_activate_queue=[("u27", True, "ja_JP|ja", True, ())],
+                rows={"u26": types.SimpleNamespace(set_pct=lambda *_: None, push_step=lambda *_: None, set_task=lambda *_: None)},
+                lbl_restore_done=None,
+                restore_done_count=0,
+                daily_restore_count=0,
+                daily_restore_date="2026-12-14",
+                hourly_restore_stats=BB_RB.HourlyRestoreStats("2026-12-14", {}),
+                log=lambda *_a, **_kw: None,
+                _set_mascot_state=lambda *_a, **_kw: None,
+                _update_restore_counter=lambda: None,
+                _save_settings_from_ui=lambda: None,
+                _queue_auto_activate=Mock(),
+                _start_auto_activate_batch_if_ready=Mock(),
+                _post_ui=lambda *_a, **_kw: None,
+                _count_restore_done=lambda: None,
+                _should_log_stream_line=lambda *_a: True,
+                _parse_any_percent=lambda *_a: None,
+                _restore_device_absent_since={},
+                _restore_batch_moved_count=0,
+                after=lambda *_a, **_kw: None,
+            )
+            app.operations.begin("u27", "restore")
+            app.operations.transition("u27", "restore", "auto_activate")
+            app.operations.begin("u26", "restore")
+            gate = BB_RB.RestoreBatchGate(["u26"])
+
+            with patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
+                BB_RB, "run_stream", return_value=(0, ["Restore Successful."])
+            ), patch.object(BB_RB, "run_capture", return_value=(0, "")), patch.object(
+                BB_RB, "which_tool", return_value="idevicediagnostics.exe"
+            ):
+                BB_RB.App._restore_worker(
+                    app, "u26", backup, str(dest), "A",
+                    auto_activate=False, set_language=True, language_preset="ja_JP|ja",
+                    operation_reserved=True, restore_batch=gate, webclips=(),
+                )
+
+            app._start_auto_activate_batch_if_ready.assert_called_once()
+            self.assertEqual({"u27": "auto_activate"}, app.operations.snapshot())
 
 
 if __name__ == "__main__":

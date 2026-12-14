@@ -5869,14 +5869,15 @@ class App(tk.Tk):
                 getattr(self, "_restore_device_absent_since", {}).pop(target_udid, None)
                 _all_done = len(self.active_restores) == 0  # Kiểm tra trong lock
                 batch_done_count = getattr(self, "_restore_batch_moved_count", 0)
+                queued_count = len(getattr(self, "auto_activate_queue", ())) if _all_done else 0
             if operation_reserved:
                 self.operations.end(target_udid, "restore")
-            if _all_done and auto_activate:
-                queued_count = len(self.auto_activate_queue)
-                self._set_mascot_state("reboot", count=queued_count)
+            if _all_done and (queued_count > 0 or auto_activate):
+                if queued_count > 0:
+                    self._set_mascot_state("reboot", count=queued_count)
                 self._start_auto_activate_batch_if_ready()
-            # === THÔNG BÁO RÚT MÁY KHI TẤT CẢ ĐỢT XONG (chỉ khi Auto Activate TẮT) ===
-            if _all_done and not auto_activate:
+            # === THÔNG BÁO RÚT MÁY KHI TẤT CẢ ĐỢT XONG (chỉ khi không có máy nào chờ Auto Activate) ===
+            if _all_done and queued_count == 0 and not auto_activate:
                 done_count = batch_done_count
                 batch_has_errors = restore_batch is not None and (
                     done_count != restore_batch.total or restore_batch.reboot_failure_count() > 0
