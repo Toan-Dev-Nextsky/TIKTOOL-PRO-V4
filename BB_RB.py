@@ -251,7 +251,6 @@ DEFAULT_SETTINGS = {
     "setLangAfterActive": True,           # Đặt ngôn ngữ tự động sau khi Batch Activate
     "autoActivateAfterRestore": True,      # Tự động Activate ngay sau khi Restore xong
     "autoWebclipAfterRestore": False,      # Tự tạo Web App rồi Activate sau khi Restore xong
-    "autoActivateIos27": False,            # Chỉ tự động Batch Activate sau Restore cho máy iOS 27+
     "active": "A",                        # Kho nguồn mặc định: "A" (A->B) hoặc "B" (B->A)
     "customWebclipLink": "",                      # Để trống, người dùng tự nhập link
     "customWebclipLink2": "",
@@ -406,6 +405,29 @@ def run_capture(cmd_list, timeout=120):
     if result.timed_out and returncode == 0:
         returncode = -1
     return returncode, output
+
+
+def clear_stale_restore_applications_plist(udid, timeout=10):
+    """Xóa file tồn dư /iTunesRestore/RestoreApplications.plist trên iPhone qua AFC.
+
+    Trên iOS 27+, file tồn dư từ các lần Restore cũ khiến migrationpluginwrapper(Apps)
+    tạo App Placeholder giả cho TikTokLite sau reboot làm SpringBoard ẩn mất icon.
+    Trả về True khi thật sự xóa được file tồn dư, False khi không có file hoặc bỏ qua.
+    """
+    afc_exe = which_tool("afcclient")
+    if not afc_exe or not os.path.isfile(afc_exe):
+        return False
+    try:
+        res = PROCESS_RUNNER.run_capture(
+            [afc_exe, "-u", udid, "rm", "/iTunesRestore/RestoreApplications.plist"],
+            timeout=timeout,
+        )
+    except Exception:
+        return False
+    out_low = f"{res.output or ''}\n{res.error or ''}".lower()
+    if res.returncode == 0 and "not found" not in out_low and "failed to remove" not in out_low:
+        return True
+    return False
 
 # ================== CẤU HÌNH & TIỆN ÍCH WEBCLIP / WEB APP ==================
 WEBCLIP_TIKTOK_PNG = os.path.join(BASE_DIR, "tiktok.png")
@@ -1523,7 +1545,6 @@ class App(tk.Tk):
         self.var_set_lang_after_active = tk.BooleanVar(value=DEFAULT_SETTINGS["setLangAfterActive"])
         self.var_auto_activate_after_restore = tk.BooleanVar(value=DEFAULT_SETTINGS["autoActivateAfterRestore"])
         self.var_auto_webclip_after_restore = tk.BooleanVar(value=DEFAULT_SETTINGS["autoWebclipAfterRestore"])
-        self.var_auto_activate_ios27 = tk.BooleanVar(value=DEFAULT_SETTINGS["autoActivateIos27"])
         self.var_active_store = tk.StringVar(value="A")  # Kho nguồn: A hoặc B
         self.var_custom_webclip_link = tk.StringVar(value=DEFAULT_SETTINGS["customWebclipLink"])
         self.var_custom_webclip_link2 = tk.StringVar(value=DEFAULT_SETTINGS["customWebclipLink2"])
@@ -2242,13 +2263,13 @@ class App(tk.Tk):
         )
         self.lbl_log_dev_info.pack(side="left", padx=(5, 0))
 
-        # Cột phải thanh tiêu đề log: Dọn máy đỏ + Checkbox Tự Activate iOS 27 + Nút Đổi lệnh iOS 27 thủ công
-        frame_ios27_ctrl = tk.Frame(frame_log_head, bg=COLOR_PANEL_BG)
-        frame_ios27_ctrl.grid(row=0, column=2, sticky="e", padx=8, pady=1)
+        # Cột phải thanh tiêu đề log: Dọn máy đỏ
+        frame_log_ctrl = tk.Frame(frame_log_head, bg=COLOR_PANEL_BG)
+        frame_log_ctrl.grid(row=0, column=2, sticky="e", padx=8, pady=1)
 
         self._clean_heavy_state = (False, 0)
         self.btn_clean_heavy = tk.Button(
-            frame_ios27_ctrl,
+            frame_log_ctrl,
             text="Dọn máy đỏ (0)",
             font=("Segoe UI", 8, "bold"),
             fg=COLOR_TEXT_DIM,
@@ -2266,56 +2287,7 @@ class App(tk.Tk):
             state="disabled",
             command=self.batch_clean_heavy_devices,
         )
-        self.btn_clean_heavy.pack(side="left", padx=(0, 6))
-
-        self.chk_auto_activate_ios27 = tk.Checkbutton(
-            frame_ios27_ctrl,
-            text="Tự Activate iOS 27",
-            font=("Segoe UI", 8, "bold"),
-            fg=COLOR_IOS_27_ACCENT,
-            bg=COLOR_PANEL_BG,
-            selectcolor=COLOR_KHO_INNER,
-            activebackground=COLOR_PANEL_BG,
-            activeforeground=COLOR_IOS_27_ACCENT,
-            variable=self.var_auto_activate_ios27,
-            command=self._save_settings_from_ui,
-            cursor="hand2",
-        )
-        self.chk_auto_activate_ios27.pack(side="left", padx=(0, 6))
-
-        self._set_lang_ios27_state = (False, 0)
-        self.btn_set_lang_ios27 = tk.Button(
-            frame_ios27_ctrl,
-            text="↻ Đổi lệnh iOS 27 (0)",
-            font=("Segoe UI", 8, "bold"),
-            fg=COLOR_TEXT_DIM,
-            disabledforeground=COLOR_TEXT_DIM,
-            bg=COLOR_SUB_BG,
-            activebackground=COLOR_WHITE_BORDER,
-            activeforeground=COLOR_TEXT_WHITE,
-            relief="flat",
-            bd=0,
-            cursor="arrow",
-            highlightbackground=COLOR_BORDER_LIGHT,
-            highlightthickness=1,
-            padx=8,
-            pady=1,
-            state="disabled",
-            command=self.batch_set_lang_ios27,
-        )
-        self.btn_set_lang_ios27.pack(side="left")
-        self.btn_set_lang_ios27.bind(
-            "<Enter>",
-            lambda _e: self.btn_set_lang_ios27.config(bg="#334155", fg="#FDE68A")
-            if getattr(self, "_set_lang_ios27_state", (False, 0))[0]
-            else None,
-        )
-        self.btn_set_lang_ios27.bind(
-            "<Leave>",
-            lambda _e: self.btn_set_lang_ios27.config(bg=COLOR_BTN_ELEVATED, fg=COLOR_IOS_27_ACCENT)
-            if getattr(self, "_set_lang_ios27_state", (False, 0))[0]
-            else None,
-        )
+        self.btn_clean_heavy.pack(side="left")
 
         self.txt_log = tk.Text(frame_log, font=("Consolas", 10), bg=COLOR_CONSOLE_BG, fg="#CBD5E1", bd=0, highlightthickness=0, insertbackground=COLOR_CYAN_ACCENT, selectbackground=COLOR_CYAN_MAIN, selectforeground="#FFFFFF")
         self.txt_log.pack(fill="both", expand=True, padx=6, pady=4)
@@ -3072,27 +3044,6 @@ class App(tk.Tk):
             return "reboot"
         return None
 
-    def _is_ios27_device(self, udid):
-        """Trả về True nếu thiết bị đang chạy iOS 27+ (dựa vào card hoặc info_cache)."""
-        card = getattr(self, "rows", {}).get(udid)
-        info = getattr(card, "info", None) or {}
-        ios_str = str(info.get("ios", "") or "")
-        if not ios_str:
-            cached = getattr(self, "info_cache", {}).get(udid) or {}
-            ios_str = str(cached.get("ios", "") or "")
-        return parse_ios_ver(ios_str)[0] >= 27
-
-    def _idle_ios27_udids_unlocked(self, now=None):
-        """Trả về danh sách UDID đang chạy iOS 27+ và hoàn toàn nhàn rỗi."""
-        ready = []
-        for udid, card in getattr(self, "rows", {}).items():
-            if App._device_busy_reason_unlocked(self, udid, now=now) is not None:
-                continue
-            info = getattr(card, "info", {}) or {}
-            if parse_ios_ver(str(info.get("ios", "") or ""))[0] >= 27:
-                ready.append(udid)
-        return ready
-
     def _idle_heavy_udids_unlocked(self, now=None):
         """Trả về danh sách UDID đang báo dung lượng đỏ (nặng) và hoàn toàn nhàn rỗi."""
         ready = []
@@ -3310,75 +3261,6 @@ class App(tk.Tk):
             else:
                 rem_heavy = len(App._idle_heavy_udids_unlocked(self))
             App._update_clean_heavy_button(self, rem_heavy)
-
-    def _update_set_lang_ios27_button(self, count):
-        btn = getattr(self, "btn_set_lang_ios27", None)
-        if btn is None:
-            return
-        if hasattr(self, "_is_ui_thread") and not self._is_ui_thread():
-            if hasattr(self, "_post_ui"):
-                self._post_ui(self._update_set_lang_ios27_button, count)
-            return
-        count = max(0, int(count))
-        enabled = count > 0
-        state_key = (enabled, count)
-        if getattr(self, "_set_lang_ios27_state", None) == state_key:
-            return
-        self._set_lang_ios27_state = state_key
-        try:
-            if not btn.winfo_exists():
-                return
-            if enabled:
-                btn.config(
-                    text=f"↻ Đổi lệnh iOS 27 ({count})",
-                    state="normal",
-                    fg=COLOR_IOS_27_ACCENT,
-                    bg=COLOR_BTN_ELEVATED,
-                    highlightbackground=COLOR_IOS_27_ACCENT,
-                    cursor="hand2",
-                )
-            else:
-                btn.config(
-                    text="↻ Đổi lệnh iOS 27 (0)",
-                    state="disabled",
-                    fg=COLOR_TEXT_DIM,
-                    bg=COLOR_SUB_BG,
-                    highlightbackground=COLOR_BORDER_LIGHT,
-                    cursor="arrow",
-                )
-        except Exception:
-            pass
-
-    def batch_set_lang_ios27(self):
-        """Chạy Đổi lệnh (đặt lại ngôn ngữ) đồng loạt tất cả thiết bị iOS 27+ đang nhàn rỗi (không đụng iOS 26 hay máy đang bận)."""
-        if not self._require_license():
-            return False
-        ok, msg = _ios_usable()
-        if not ok:
-            messagebox.showerror("Đổi lệnh iOS 27", f"Không tìm thấy ios.exe hợp lệ.\n\n{msg}")
-            return False
-        lock = getattr(self, "lock", None)
-        if lock is not None:
-            with lock:
-                targets = App._idle_ios27_udids_unlocked(self)
-        else:
-            targets = App._idle_ios27_udids_unlocked(self)
-        if not targets:
-            App._update_set_lang_ios27_button(self, 0)
-            self.log("SYSTEM", "Không có thiết bị iOS 27+ nào đang nhàn rỗi để Đổi lệnh.", is_warn=True)
-            return False
-        preset = self.var_lang_locale.get() if hasattr(self, "var_lang_locale") else DEFAULT_SETTINGS["langLocale"]
-        loc, lng = _parse_lang_preset(preset)
-        self.log("SYSTEM", f"Bắt đầu Đổi lệnh ({lng}/{loc}) đồng loạt {len(targets)} thiết bị iOS 27+...")
-        started = 0
-        for udid in targets:
-            if self._launch_language(udid):
-                started += 1
-        App._update_set_lang_ios27_button(self, len(targets) - started)
-        if started == 0:
-            self.log("SYSTEM", "Tất cả các máy iOS 27+ đều đang bận thao tác khác.", is_warn=True)
-            return False
-        return True
 
     def batch_reboot_all(self):
         """Khởi động lại toàn bộ dàn máy đang cắm."""
@@ -4623,8 +4505,6 @@ class App(tk.Tk):
             if "setLangAfterActive" in data: self.var_set_lang_after_active.set(bool(data["setLangAfterActive"]))
             if "autoActivateAfterRestore" in data: self.var_auto_activate_after_restore.set(bool(data["autoActivateAfterRestore"]))
             if "autoWebclipAfterRestore" in data: self.var_auto_webclip_after_restore.set(bool(data["autoWebclipAfterRestore"]))
-            if "autoActivateIos27" in data and hasattr(self, "var_auto_activate_ios27"):
-                self.var_auto_activate_ios27.set(bool(data["autoActivateIos27"]))
             if "active" in data and data["active"] in ("A", "B"): self.var_active_store.set(data["active"])
             if "showBackupIpaTabs" in data:
                 new_show_extra = bool(data["showBackupIpaTabs"])
@@ -4700,9 +4580,8 @@ class App(tk.Tk):
             data["setLangAfterActive"] = self.var_set_lang_after_active.get()
             data["autoActivateAfterRestore"] = self.var_auto_activate_after_restore.get()
             data["autoWebclipAfterRestore"] = self.var_auto_webclip_after_restore.get()
-            if hasattr(self, "var_auto_activate_ios27"):
-                data["autoActivateIos27"] = bool(self.var_auto_activate_ios27.get())
             data.pop("autoBlockUpdateAfterRestore", None)
+            data.pop("autoActivateIos27", None)
             data.pop("autoSetLangIos27", None)
             data.pop("autoRebootIos27", None)
             data["active"] = self.var_active_store.get()
@@ -5218,17 +5097,13 @@ class App(tk.Tk):
             if need_relayout:
                 self._relayout_cards()
 
-            idle_ios27_cnt = 0
             idle_heavy_cnt = 0
             for u, card in self.rows.items():
                 is_idle = App._device_busy_reason_unlocked(self, u, now=now_ts) is None
                 if is_idle:
                     card_info = getattr(card, "info", {}) or {}
-                    if parse_ios_ver(str(card_info.get("ios", "") or ""))[0] >= 27:
-                        idle_ios27_cnt += 1
                     if _is_heavy_storage(card_info.get("storage")):
                         idle_heavy_cnt += 1
-            App._update_set_lang_ios27_button(self, idle_ios27_cnt)
             App._update_clean_heavy_button(self, idle_heavy_cnt)
 
             dev_cnt = len(self.rows)
@@ -5298,7 +5173,6 @@ class App(tk.Tk):
 
         auto_activate = bool(self.var_auto_activate_after_restore.get())
         auto_webclip = bool(getattr(self, "var_auto_webclip_after_restore", None) and self.var_auto_webclip_after_restore.get())
-        auto_activate_ios27 = bool(getattr(self, "var_auto_activate_ios27", None) and self.var_auto_activate_ios27.get())
         webclips = self._custom_webclips() if auto_webclip else ()
         if auto_webclip and not webclips:
             messagebox.showwarning("THIẾU LINK WEB APP", "Vui lòng nhập ít nhất một link Web App trước khi Restore.")
@@ -5319,12 +5193,11 @@ class App(tk.Tk):
             self.active_restores.update(udid for udid, _ in jobs)
         self.log("SYSTEM", f"Restore {len(jobs)} máy: hoãn reboot đến khi toàn bộ lệnh restore trong đợt kết thúc.")
         for target_udid, bk_path in jobs:
-            dev_auto_activate = auto_activate or (auto_activate_ios27 and App._is_ios27_device(self, target_udid))
             try:
                 threading.Thread(
                     target=self._restore_worker,
                     args=(
-                        target_udid, bk_path, target_root, src_label, dev_auto_activate,
+                        target_udid, bk_path, target_root, src_label, auto_activate,
                         set_language, language_preset, True, restore_batch, webclips,
                     ),
                     daemon=True,
@@ -5721,9 +5594,15 @@ class App(tk.Tk):
                 except Exception as e:
                     self.log(target_udid, f"⚠️ Không nhúng được Web App vào phôi (vẫn tiếp tục Restore): {e}", is_warn=True)
 
+            try:
+                if clear_stale_restore_applications_plist(target_udid):
+                    self.log(target_udid, "🧹 Đã dọn /iTunesRestore/RestoreApplications.plist tồn dư (chống mất icon TikTok iOS 27).")
+            except Exception as e:
+                self.log(target_udid, f"⚠️ Không dọn được RestoreApplications.plist qua AFC (vẫn tiếp tục Restore): {e}", is_warn=True)
+
             base_dir = os.path.dirname(backup_folder_full)
             src_name = os.path.basename(backup_folder_full)
-            cmd = ["idevicebackup2", "-u", target_udid, "-s", src_name, "restore", os.path.normpath(base_dir), "--settings", "--remove"]
+            cmd = ["idevicebackup2", "-u", target_udid, "-s", src_name, "restore", os.path.normpath(base_dir), "--settings", "--remove", "--skip-apps"]
             if restore_batch is not None:
                 cmd.append("--no-reboot")
             self.log(target_udid, f"Bắt đầu Restore: {src_name} | hoãn reboot={restore_batch is not None}")

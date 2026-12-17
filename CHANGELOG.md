@@ -2,6 +2,16 @@
 
 Tất cả những thay đổi và nâng cấp quan trọng của dự án được ghi nhận đầy đủ tại đây.
 
+## [Diệt tận gốc lỗi mất icon TikTok iOS 27 & Gỡ bộ nút iOS 27] - 2026-12-17
+
+- **Diệt tận gốc lỗi mất icon TikTok trên iOS 27+ (không sửa phôi backup)**:
+  - Thêm `clear_stale_restore_applications_plist(udid)` trong `BB_RB.py` để xóa file tồn dư `/iTunesRestore/RestoreApplications.plist` trên iPhone qua `afcclient.exe` trước khi Restore (ngăn `migrationpluginwrapper(Apps)` tạo `App Placeholder: TikTokLite` khiến SpringBoard ẩn mất icon sau reboot).
+  - Thêm cờ `--skip-apps` vào lệnh `idevicebackup2 restore ... --settings --remove --skip-apps` trong `App._restore_worker` để không ghi mới `/iTunesRestore/RestoreApplications.plist` lên máy.
+- **Gỡ bỏ bộ nút iOS 27 ở góc phải thanh tiêu đề log (`frame_log_head`)**:
+  - Gỡ `chk_auto_activate_ios27` (`Tự Activate iOS 27`, khóa `autoActivateIos27`), `btn_set_lang_ios27` (`↻ Đổi lệnh iOS 27 (N)`, `batch_set_lang_ios27`), `_update_set_lang_ios27_button`, `_is_ios27_device`, `_idle_ios27_udids_unlocked` và bộ đếm `idle_ios27_cnt` trong `_sync_cards`; giữ nguyên nút `Dọn máy đỏ (0)` và toàn bộ các nút top-bar (`BATCH ACTIVATE (ALL)`, `Đổi lệnh`, `Khởi Động Lại`, `Tự Activate sau Restore`).
+  - `_save_settings_from_ui` tự động dọn khóa cũ `autoActivateIos27` khỏi `settings.json` khi lưu.
+- **Kiểm thử**: Bổ sung 2 unit test trong `RestoreWorkflowTests` và cập nhật test UI/settings trong [tests/test_app_workflows.py](file:///c:/TIKTOOL%20PRO%20V4/tests/test_app_workflows.py); `python -m py_compile BB_RB.py` sạch và **180/180 unit tests PASS** (`settings.json` giữ nguyên), đã test thực tế thành công trên 2 máy iOS 27.2.1.
+
 ## [Nút Reboot nhanh iOS 27 & Tự Reboot iOS 27 đồng loạt sau Restore] - 2026-12-11
 
 - **Gỡ nút Reboot riêng trên từng thẻ thiết bị**: Bỏ `DeviceCard.btn_reboot`, `set_reboot_enabled`, `_trigger_single_reboot`, `reboot_single_device`, và giữ lại phần bảo vệ trạng thái bận `_device_busy_reason_unlocked` cho thao tác reboot hàng loạt.

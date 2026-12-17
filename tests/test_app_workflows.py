@@ -226,6 +226,61 @@ class RestoreWorkflowTests(unittest.TestCase):
             self.assertEqual(1, app._restore_batch_moved_count)
             self.assertTrue(any("ĐÃ RESTORE XONG 1 MÁY" in args[1] for args, _ in app.messages))
 
+    def test_restore_worker_passes_skip_apps_and_clears_stale_restore_applications_plist(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store_a = Path(temp_dir, "store_a")
+            store_b = Path(temp_dir, "store_b")
+            store_a.mkdir()
+            store_b.mkdir()
+            source = make_backup(store_a)
+            app = make_worker_app()
+            recorded_cmds = []
+
+            def fake_run_stream(cmd, on_line=None, cancel_check=None):
+                recorded_cmds.append(list(cmd))
+                return 0, ["Restore Successful."]
+
+            with patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
+                BB_RB, "clear_stale_restore_applications_plist", return_value=True
+            ) as clear_mock, patch.object(
+                BB_RB, "run_stream", side_effect=fake_run_stream
+            ), patch.object(BB_RB.threading, "Thread"):
+                BB_RB.App._restore_worker(app, "TARGET-UDID", source, str(store_b), "A")
+
+            clear_mock.assert_called_once_with("TARGET-UDID")
+            self.assertEqual(1, len(recorded_cmds))
+            self.assertIn("--skip-apps", recorded_cmds[0])
+
+    def test_clear_stale_restore_applications_plist_distinguishes_deleted_vs_not_found(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fake_exe = Path(temp_dir, "afcclient.exe")
+            fake_exe.write_bytes(b"")
+
+            with patch.object(BB_RB, "which_tool", return_value=str(fake_exe)), patch.object(
+                BB_RB.PROCESS_RUNNER, "run_capture", return_value=cmd_result(returncode=0, output="")
+            ) as run_mock:
+                self.assertTrue(BB_RB.clear_stale_restore_applications_plist("u1"))
+                run_mock.assert_called_once_with(
+                    [str(fake_exe), "-u", "u1", "rm", "/iTunesRestore/RestoreApplications.plist"],
+                    timeout=10,
+                )
+
+            with patch.object(BB_RB, "which_tool", return_value=str(fake_exe)), patch.object(
+                BB_RB.PROCESS_RUNNER,
+                "run_capture",
+                return_value=cmd_result(
+                    returncode=0,
+                    output="Error: Failed to remove '/iTunesRestore/RestoreApplications.plist': Not found (8)",
+                ),
+            ):
+                self.assertFalse(BB_RB.clear_stale_restore_applications_plist("u1"))
+
+            with patch.object(BB_RB, "which_tool", return_value=None), patch.object(
+                BB_RB.PROCESS_RUNNER, "run_capture"
+            ) as run_mock:
+                self.assertFalse(BB_RB.clear_stale_restore_applications_plist("u1"))
+                run_mock.assert_not_called()
+
 
 class UiThreadTests(unittest.TestCase):
     def test_worker_log_enqueues_without_calling_tk_after(self):
@@ -2588,89 +2643,6 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         finally:
             root.destroy()
 
-    def test_batch_set_lang_ios27_runs_only_idle_ios27_devices_and_updates_button(self):
-        """Nút Đổi lệnh iOS 27 chỉ chạy ios.exe lang cho máy iOS 27+ đang nhàn rỗi, bỏ qua iOS 26 và máy đang bận."""
-        messages = []
-        root = BB_RB.tk.Tk()
-        root.withdraw()
-        try:
-            btn = BB_RB.tk.Button(root, text="↻ Đổi lệnh iOS 27 (0)", state="disabled")
-            def _mock_card(ios_ver):
-                return types.SimpleNamespace(
-                    info={"ios": ios_ver, "trusted": True},
-                    push_step=lambda *_a, **_kw: None,
-                    set_pct=lambda *_a, **_kw: None,
-                    set_task=lambda *_a, **_kw: None,
-                )
-
-            app = types.SimpleNamespace(
-                lock=threading.Lock(),
-                operations=BB_RB.OperationRegistry(),
-                active_restores={"u27_restoring"},
-                active_backups=set(),
-                active_activates=set(),
-                auto_activate_queue=[],
-                reboot_tracker=RebootTracker(),
-                _reboot_hidden_cards=set(),
-                var_lang_locale=_Value("ja_JP|ja"),
-                btn_set_lang_ios27=btn,
-                _set_lang_ios27_state=(False, 0),
-                rows={
-                    "u26": _mock_card("26.6.1"),
-                    "u27_idle_1": _mock_card("27.0"),
-                    "u27_idle_2": _mock_card("27.1.2"),
-                    "u27_restoring": _mock_card("27.0"),
-                    "u27_backup": _mock_card("27.0"),
-                    "u27_rebooting": _mock_card("27.0"),
-                },
-                _require_license=lambda: True,
-                _is_ui_thread=lambda: True,
-                log=lambda *args, **kwargs: messages.append((args, kwargs)),
-            )
-            app.operations.begin("u27_backup", "backup")
-            app.reboot_tracker.mark("u27_rebooting", timeout=45.0)
-            app._begin_operation = types.MethodType(BB_RB.App._begin_operation, app)
-            app._launch_language = types.MethodType(BB_RB.App._launch_language, app)
-            app._set_language_locale_worker = types.MethodType(BB_RB.App._set_language_locale_worker, app)
-            app.batch_set_lang_ios27 = types.MethodType(BB_RB.App.batch_set_lang_ios27, app)
-
-            with app.lock:
-                idle_27 = BB_RB.App._idle_ios27_udids_unlocked(app)
-            self.assertEqual(["u27_idle_1", "u27_idle_2"], idle_27)
-
-            BB_RB.App._update_set_lang_ios27_button(app, len(idle_27))
-            self.assertEqual("normal", str(btn.cget("state")))
-            self.assertEqual("↻ Đổi lệnh iOS 27 (2)", str(btn.cget("text")))
-
-            BB_RB.App._update_set_lang_ios27_button(app, 0)
-            self.assertEqual("disabled", str(btn.cget("state")))
-            self.assertEqual("↻ Đổi lệnh iOS 27 (0)", str(btn.cget("text")))
-
-            # Phục hồi state=normal (2) rồi bấm Đổi lệnh iOS 27
-            BB_RB.App._update_set_lang_ios27_button(app, 2)
-            with patch.object(BB_RB, "_ios_usable", return_value=(True, "ios.exe")), patch.object(
-                BB_RB, "_fixed_ios_exe", return_value="ios.exe"
-            ), patch.object(BB_RB.threading, "Thread", _ImmediateThread), patch.object(
-                BB_RB, "run_capture", return_value=(0, "ok")
-            ) as cap:
-                ok = app.batch_set_lang_ios27()
-
-            self.assertTrue(ok)
-            self.assertEqual(
-                [
-                    ["ios.exe", "lang", "--setlocale=ja_JP", "--setlang=ja", "--udid=u27_idle_1", "--nojson"],
-                    ["ios.exe", "lang", "--setlocale=ja_JP", "--setlang=ja", "--udid=u27_idle_2", "--nojson"],
-                ],
-                [c.args[0] for c in cap.call_args_list],
-            )
-            self.assertFalse(app.reboot_tracker.is_waiting("u27_idle_1"))
-            self.assertFalse(app.reboot_tracker.is_waiting("u27_idle_2"))
-            self.assertFalse(app.reboot_tracker.is_waiting("u26"))
-            self.assertEqual("disabled", str(btn.cget("state")))
-            self.assertEqual("↻ Đổi lệnh iOS 27 (0)", str(btn.cget("text")))
-        finally:
-            root.destroy()
-
     def test_device_storage_usage_parsing_and_card_warning_badge(self):
         """Đọc dung lượng thực từ com.apple.disk_usage và tô cảnh báo đỏ trên DeviceCard khi nặng (>=36GB hoặc trống <15GB)."""
         sample_fast = (
@@ -2879,7 +2851,6 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 ("var_active_store", BB_RB.tk.StringVar(value="A")),
                 ("var_auto_activate_after_restore", BB_RB.tk.BooleanVar(value=False)),
                 ("var_auto_webclip_after_restore", BB_RB.tk.BooleanVar(value=False)),
-                ("var_auto_activate_ios27", BB_RB.tk.BooleanVar(value=False)),
                 ("restore_done_count", 0),
                 ("daily_restore_count", 0),
                 ("hourly_restore_stats", BB_RB.HourlyRestoreStats("2026-12-12", {})),
@@ -2915,7 +2886,6 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 "batch_clear_crashlogs_all",
                 "batch_enable_devmode_all",
                 "batch_clean_heavy_devices",
-                "batch_set_lang_ios27",
                 "start_backup_all",
                 "start_restore_all",
                 "_confirm_reset_restore_counter",
@@ -2949,19 +2919,21 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 self.assertTrue(getattr(frame, bname).winfo_exists())
             self.assertFalse(hasattr(frame, "btn_reboot_ios27"))
             self.assertFalse(hasattr(frame, "chk_auto_reboot_ios27"))
-            self.assertTrue(hasattr(frame, "btn_set_lang_ios27"))
-            self.assertTrue(hasattr(frame, "chk_auto_activate_ios27"))
-            self.assertTrue(frame.chk_auto_activate_ios27.winfo_exists())
+            self.assertFalse(hasattr(frame, "btn_set_lang_ios27"))
+            self.assertFalse(hasattr(frame, "chk_auto_activate_ios27"))
             self.assertFalse(hasattr(frame, "chk_auto_set_lang_ios27"))
             self.assertFalse(hasattr(frame, "chk_auto_block_update"))
         finally:
             root.destroy()
 
     def test_auto_set_lang_ios27_removed_and_legacy_settings_stripped(self):
-        """Đã gỡ bỏ hoàn toàn Tự Đổi lệnh iOS 27 và Tự Chặn Update iOS, đồng thời dọn key cũ khỏi settings.json khi lưu."""
+        """Đã gỡ bỏ hoàn toàn Tự Activate iOS 27, Đổi lệnh iOS 27 và Tự Chặn Update iOS, đồng thời dọn key cũ khỏi settings.json khi lưu."""
+        self.assertNotIn("autoActivateIos27", BB_RB.DEFAULT_SETTINGS)
         self.assertNotIn("autoSetLangIos27", BB_RB.DEFAULT_SETTINGS)
         self.assertNotIn("autoRebootIos27", BB_RB.DEFAULT_SETTINGS)
         self.assertNotIn("autoBlockUpdateAfterRestore", BB_RB.DEFAULT_SETTINGS)
+        self.assertFalse(hasattr(BB_RB.App, "batch_set_lang_ios27"))
+        self.assertFalse(hasattr(BB_RB.App, "_update_set_lang_ios27_button"))
         self.assertFalse(hasattr(BB_RB.App, "_run_post_restore_ios27_set_lang_batch"))
         self.assertFalse(hasattr(BB_RB.App, "_auto_set_lang_ios27_enabled"))
 
@@ -2979,6 +2951,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             temp_settings = Path(tmpdir) / "settings.json"
             temp_settings.write_text(
                 json.dumps({
+                    "autoActivateIos27": True,
                     "autoSetLangIos27": True,
                     "autoRebootIos27": True,
                     "autoBlockUpdateAfterRestore": True,
@@ -3017,99 +2990,10 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 )
                 BB_RB.App._save_settings_from_ui(app)
                 saved = json.loads(temp_settings.read_text(encoding="utf-8"))
+                self.assertNotIn("autoActivateIos27", saved)
                 self.assertNotIn("autoSetLangIos27", saved)
                 self.assertNotIn("autoRebootIos27", saved)
                 self.assertNotIn("autoBlockUpdateAfterRestore", saved)
-
-    def test_auto_activate_ios27_only_activates_ios27_devices_in_mixed_batch(self):
-        """Khi bật Tự Activate iOS 27 và tắt Auto Activate chung, chỉ máy iOS 27+ tự Activate sau Restore."""
-        self.assertIn("autoActivateIos27", BB_RB.DEFAULT_SETTINGS)
-        self.assertFalse(BB_RB.DEFAULT_SETTINGS["autoActivateIos27"])
-
-        recorded = []
-        app = types.SimpleNamespace(
-            active_restores=set(),
-            lock=threading.Lock(),
-            operations=BB_RB.OperationRegistry(),
-            rows={
-                "u26": types.SimpleNamespace(info={"ios": "26.6.1"}),
-                "u27": types.SimpleNamespace(info={"ios": "27.2.1"}),
-            },
-            info_cache={},
-            pending_restore_map=[("u26", "C:/bk1"), ("u27", "C:/bk2")],
-            var_active_store=_Value("A"),
-            var_auto_activate_after_restore=_Value(False),
-            var_auto_webclip_after_restore=_Value(False),
-            var_auto_activate_ios27=_Value(True),
-            var_set_lang_after_active=_Value(True),
-            var_lang_locale=_Value("ja_JP|ja"),
-            lbl_path_a=types.SimpleNamespace(cget=lambda _k: "C:/A"),
-            lbl_path_b=types.SimpleNamespace(cget=lambda _k: "C:/B"),
-            btn_run_conf=types.SimpleNamespace(config=lambda **_kw: None),
-            btn_cancel_conf=types.SimpleNamespace(config=lambda **_kw: None),
-            log=lambda *_a, **_kw: None,
-            after=lambda *_a, **_kw: None,
-            _hide_confirm_frame=lambda: None,
-            _restore_worker=lambda udid, _bk, _dst, _src, auto_act, *_rest: recorded.append((udid, auto_act)),
-        )
-        app._begin_operation = lambda u, k: app.operations.begin(u, k)
-
-        with patch.object(BB_RB, "which_tool", return_value="idevicediagnostics.exe"), patch.object(
-            BB_RB.threading, "Thread", _ImmediateThread
-        ):
-            BB_RB.App._execute_confirmed_restore(app)
-
-        self.assertEqual([("u26", False), ("u27", True)], recorded)
-
-        # Kiểm tra lưu và nạp lại autoActivateIos27 qua settings.json
-        class _SetVar:
-            def __init__(self, initial=False):
-                self._v = initial
-
-            def get(self):
-                return self._v
-
-            def set(self, val):
-                self._v = val
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            temp_settings = Path(tmpdir) / "settings.json"
-            temp_settings.write_text("{}", encoding="utf-8")
-            with patch.object(BB_RB, "SETTINGS_FP", str(temp_settings)):
-                save_app = types.SimpleNamespace(
-                    _applying_settings=False,
-                    _webclip_link_loaded=True,
-                    var_tik=_SetVar(False),
-                    var_lite=_SetVar(False),
-                    var_pro=_SetVar(False),
-                    var_auto_activate_after_restore=_SetVar(False),
-                    var_auto_webclip_after_restore=_SetVar(False),
-                    var_auto_activate_ios27=_SetVar(True),
-                    var_active_store=_SetVar("A"),
-                    var_show_extra_tabs=_SetVar(True),
-                    var_custom_webclip_link=_SetVar(""),
-                    var_custom_webclip_link2=_SetVar(""),
-                    var_lang_locale=_SetVar("ja_JP|ja"),
-                    var_set_lang_after_active=_SetVar(True),
-                    lbl_current_lang=types.SimpleNamespace(config=lambda **_kw: None),
-                    lbl_path_a=types.SimpleNamespace(cget=lambda _k: "", config=lambda **_kw: None),
-                    lbl_path_b=types.SimpleNamespace(cget=lambda _k: "", config=lambda **_kw: None),
-                    lbl_path_gen=types.SimpleNamespace(cget=lambda _k: "", config=lambda **_kw: None),
-                    restore_done_count=0,
-                    daily_restore_count=0,
-                    daily_restore_date="2026-12-14",
-                    hourly_restore_stats=BB_RB.HourlyRestoreStats("2026-12-14", {}),
-                    _update_restore_counter=lambda: None,
-                    _on_store_switch=lambda: None,
-                    _apply_extra_tabs_visibility=lambda: None,
-                )
-                BB_RB.App._save_settings_from_ui(save_app)
-                saved = json.loads(temp_settings.read_text(encoding="utf-8"))
-                self.assertTrue(saved["autoActivateIos27"])
-
-                save_app.var_auto_activate_ios27.set(False)
-                BB_RB.App._apply_settings_to_ui(save_app, saved)
-                self.assertTrue(save_app.var_auto_activate_ios27.get())
 
     def test_mixed_batch_starts_auto_activate_when_non_activate_device_finishes_last(self):
         """Nếu máy iOS 26 (auto_activate=False) xong cuối trong lô hỗn hợp, vẫn phải kích hoạt hàng chờ Auto Activate cho iOS 27."""
@@ -3176,7 +3060,6 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             var_active_store=_Value("A"),
             var_auto_activate_after_restore=_Value(False),
             var_auto_webclip_after_restore=_Value(True),
-            var_auto_activate_ios27=_Value(False),
             var_set_lang_after_active=_Value(True),
             var_lang_locale=_Value("ja_JP|ja"),
             var_custom_webclip_link=_Value("https://linkm.site/"),
