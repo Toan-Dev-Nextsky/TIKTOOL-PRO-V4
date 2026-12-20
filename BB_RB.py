@@ -5502,23 +5502,50 @@ class App(tk.Tk):
         used_backup_paths = set()
         assigned_by_udid = {}
 
-        # Lượt 1 (Ưu tiên 1): Ghép toàn bộ bản backup trùng UDID trước để máy đứng trước
-        # không lấy mất bản backup mang UDID của máy đứng sau.
+        # Lượt 1 (Ưu tiên 1): Ghép bản backup trùng UDID VÀ cùng major iOS trước để tránh
+        # máy iOS 27 bốc nhầm phôi iOS 26 cũ trùng UDID khi trong kho có sẵn phôi iOS 27.
         for dev in connected_devices:
-            matched_udid_bks = [
+            matched_same_major = [
                 bk for bk in all_bks
                 if bk["udid"] == dev["udid"]
                 and bk["path"] not in used_backup_paths
+                and bk["ios_t"][0] == dev["ios_t"][0]
                 and bk["ios_t"] <= dev["ios_t"]
             ]
-            if matched_udid_bks:
-                chosen = matched_udid_bks[0]
+            if matched_same_major:
+                chosen = matched_same_major[0]
                 used_backup_paths.add(chosen["path"])
                 assigned_by_udid[dev["udid"]] = (chosen, "UDID Khớp (Ưu tiên 1)")
 
-        # Lượt 2 (Ưu tiên 2): Các máy chưa có cặp mới ghép theo thứ tự kho và tương thích iOS.
+        # Lượt 2 (Ưu tiên 2): Ghép theo thứ tự kho với phôi CÙNG major iOS (26→26, 27→27)
+        # để cả dàn iOS 26 lẫn iOS 27 đều vào thẳng Home khi trộn chung 1 kho.
         for dev in connected_devices:
             if dev["udid"] not in assigned_by_udid:
+                same_major_bks = [
+                    bk for bk in all_bks
+                    if bk["path"] not in used_backup_paths
+                    and bk["ios_t"][0] == dev["ios_t"][0]
+                    and bk["ios_t"] <= dev["ios_t"]
+                ]
+                if same_major_bks:
+                    chosen = same_major_bks[0]
+                    used_backup_paths.add(chosen["path"])
+                    assigned_by_udid[dev["udid"]] = (chosen, "Tương thích iOS (Ưu tiên 2)")
+
+        # Lượt 3 (Fallback khi kho hết phôi cùng major): ưu tiên UDID khớp rồi đến phôi major thấp hơn.
+        for dev in connected_devices:
+            if dev["udid"] not in assigned_by_udid:
+                fallback_udid = [
+                    bk for bk in all_bks
+                    if bk["udid"] == dev["udid"]
+                    and bk["path"] not in used_backup_paths
+                    and bk["ios_t"] <= dev["ios_t"]
+                ]
+                if fallback_udid:
+                    chosen = fallback_udid[0]
+                    used_backup_paths.add(chosen["path"])
+                    assigned_by_udid[dev["udid"]] = (chosen, "UDID Khớp (Khác major)")
+                    continue
                 compatible_bks = [
                     bk for bk in all_bks
                     if bk["path"] not in used_backup_paths
@@ -5527,7 +5554,7 @@ class App(tk.Tk):
                 if compatible_bks:
                     chosen = compatible_bks[0]
                     used_backup_paths.add(chosen["path"])
-                    assigned_by_udid[dev["udid"]] = (chosen, "Tương thích iOS (Ưu tiên 2)")
+                    assigned_by_udid[dev["udid"]] = (chosen, "Tương thích iOS (Khác major)")
 
         for dev in connected_devices:
             pair = assigned_by_udid.get(dev["udid"])

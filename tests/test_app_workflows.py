@@ -3088,6 +3088,48 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             recorded,
         )
 
+    def test_start_restore_all_prefers_same_major_ios_in_mixed_store(self):
+        """Trong kho trộn 26.5.2 + 27.0, máy iOS 27 ưu tiên bốc phôi 27.0 (kể cả khi phôi 26.5.2 đứng trước hoặc trùng UDID cũ)."""
+        confirmed = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_a = os.path.join(tmpdir, "A")
+            dst_b = os.path.join(tmpdir, "B")
+            os.makedirs(src_a)
+            os.makedirs(dst_b)
+
+            all_bks = [
+                {"folder_name": "1_bk26_stale_udid", "path": os.path.join(src_a, "1_bk26_stale_udid"), "udid": "u27_a", "ios_str": "26.5.2", "ios_t": (26, 5, 2)},
+                {"folder_name": "2_bk26_other", "path": os.path.join(src_a, "2_bk26_other"), "udid": "u99", "ios_str": "26.5.2", "ios_t": (26, 5, 2)},
+                {"folder_name": "3_bk27", "path": os.path.join(src_a, "3_bk27"), "udid": "u88", "ios_str": "27.0", "ios_t": (27, 0, 0)},
+            ]
+            app = types.SimpleNamespace(
+                active_restores=set(),
+                var_active_store=_Value("A"),
+                var_auto_webclip_after_restore=_Value(False),
+                lbl_path_a=types.SimpleNamespace(cget=lambda _k: src_a),
+                lbl_path_b=types.SimpleNamespace(cget=lambda _k: dst_b),
+                rows={
+                    "u27_a": types.SimpleNamespace(info={"trusted": True, "name": "iPhone27A", "ios": "27.2.1", "ios_t": (27, 2, 1)}),
+                    "u26_a": types.SimpleNamespace(info={"trusted": True, "name": "iPhone26A", "ios": "26.6.1", "ios_t": (26, 6, 1)}),
+                    "u27_b": types.SimpleNamespace(info={"trusted": True, "name": "iPhone27B", "ios": "27.0", "ios_t": (27, 0, 0)}),
+                },
+                _require_license=lambda: True,
+                _available_udids=lambda: ["u27_a", "u26_a", "u27_b"],
+                _save_settings_from_ui=lambda: None,
+                _custom_webclips=lambda: (),
+                _show_confirm_frame=lambda items: confirmed.extend(items),
+                log=lambda *_a, **_kw: None,
+            )
+
+            with patch.object(BB_RB, "list_valid_backups", return_value=all_bks):
+                BB_RB.App.start_restore_all(app)
+
+        by_udid = {item["udid"]: item for item in confirmed}
+        self.assertEqual("3_bk27", by_udid["u27_a"]["folder_name"])
+        self.assertEqual("1_bk26_stale_udid", by_udid["u26_a"]["folder_name"])
+        self.assertEqual("2_bk26_other", by_udid["u27_b"]["folder_name"])
+        self.assertIn("Khác major", by_udid["u27_b"]["match_type"])
+
 
 if __name__ == "__main__":
     unittest.main()
