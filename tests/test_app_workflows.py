@@ -249,6 +249,7 @@ class RestoreWorkflowTests(unittest.TestCase):
 
             clear_mock.assert_called_once_with("TARGET-UDID")
             self.assertEqual(1, len(recorded_cmds))
+            self.assertIn("--system", recorded_cmds[0])
             self.assertIn("--skip-apps", recorded_cmds[0])
 
     def test_clear_stale_restore_applications_plist_distinguishes_deleted_vs_not_found(self):

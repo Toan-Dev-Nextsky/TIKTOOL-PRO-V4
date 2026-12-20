@@ -5629,7 +5629,7 @@ class App(tk.Tk):
 
             base_dir = os.path.dirname(backup_folder_full)
             src_name = os.path.basename(backup_folder_full)
-            cmd = ["idevicebackup2", "-u", target_udid, "-s", src_name, "restore", os.path.normpath(base_dir), "--settings", "--remove", "--skip-apps"]
+            cmd = ["idevicebackup2", "-u", target_udid, "-s", src_name, "restore", os.path.normpath(base_dir), "--system", "--settings", "--remove", "--skip-apps"]
             if restore_batch is not None:
                 cmd.append("--no-reboot")
             self.log(target_udid, f"Bắt đầu Restore: {src_name} | hoãn reboot={restore_batch is not None}")
