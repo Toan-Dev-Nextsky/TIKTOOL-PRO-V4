@@ -2,6 +2,17 @@
 
 Tất cả những thay đổi và nâng cấp quan trọng của dự án được ghi nhận đầy đủ tại đây.
 
+## [Thêm cờ `--system` cho Restore iOS 26.0/26.0.1] - 2026-12-20 (`fix/restore-system-flag-ios26`, commit `0f36a9e`)
+
+- **Nguyên nhân gốc**: Khi gọi `idevicebackup2 restore ... --settings --remove --skip-apps` thiếu cờ `--system` (`RestoreSystemFiles=false`), các máy **`iOS 26.0 / 26.0.1`** bỏ qua toàn bộ `HomeDomain` (`IconState.plist`, `purplebuddy.plist`, `Accounts3.sqlite`, `WebClips`), dẫn đến không nhận bố cục Slim v3, giữ Apple ID cũ và kẹt màn Hello (trong khi `26.5.2+` / `26.6.1` vẫn nạp bình thường).
+- **Thay đổi**:
+  - [BB_RB.py](file:///c:/TIKTOOL%20PRO%20V4/BB_RB.py#L5632): thêm cờ `--system` vào `App._restore_worker` (`idevicebackup2 -u <udid> -s <src> restore <dir> --system --settings --remove --skip-apps`), vừa đảm bảo nạp đủ `HomeDomain` trên `iOS 26.0 / 26.0.1` vừa giữ `--skip-apps` chống mất icon TikTok trên `iOS 27+`.
+  - [tests/test_app_workflows.py](file:///c:/TIKTOOL%20PRO%20V4/tests/test_app_workflows.py#L250-L253): bổ sung assert `--system` trong `test_restore_worker_passes_skip_apps_and_clears_stale_restore_applications_plist`.
+  - [AGENTS.md](file:///c:/TIKTOOL%20PRO%20V4/AGENTS.md#L46): cập nhật ghi chú `iOS 27+ Restore & Missing TikTok Icon Fix` bổ sung cơ chế `--system` cho `iOS 26.0/26.0.1`.
+- **Kiểm chứng thực tế & Unit test**:
+  - Test thật nạp vỏ `23.7H` hạ nhãn `26.0` vào máy `iOS 26.0.1 (23A355)`: đẩy đủ **`754/754` file trong `11s`** (`434` file `HomeDomain`, `173` file `TikTok Lite`, `12` file `configurationprofiles`, `KeychainDomain`), `exit 0 • Restore Successful`, **vào thẳng Home không qua Hello + icon Slim v3 gọn nguyên + TikTok Lite giữ đúng nick `legracasey2`**. Máy `iOS 26.6.1` cũng qua thẳng Home.
+  - `python -m py_compile BB_RB.py tests\test_app_workflows.py` exit `0`; `test_restore_worker_passes_skip_apps_and_clears_stale_restore_applications_plist` & `test_start_restore_all_prefers_same_major_ios_in_mixed_store` đều **OK** (`settings.json` được giữ nguyên).
+
 ## [Diệt tận gốc lỗi mất icon TikTok iOS 27 & Gỡ bộ nút iOS 27] - 2026-12-17
 
 - **Diệt tận gốc lỗi mất icon TikTok trên iOS 27+ (không sửa phôi backup)**:
