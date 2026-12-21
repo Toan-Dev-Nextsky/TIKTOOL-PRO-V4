@@ -2415,7 +2415,9 @@ class BugFixAuditRegressionTests(unittest.TestCase):
         ios_retry_ts = {"u1": 10.0}
         BB_RB.TRUSTED_CACHE.add("u1")
         try:
-            with patch.object(BB_RB, "which_tool", return_value="idevice_id.exe"), patch.object(
+            with patch.object(BB_RB.UsbmuxClient, "list_usb_udids", return_value=None), patch.object(
+                BB_RB, "which_tool", return_value="idevice_id.exe"
+            ), patch.object(
                 BB_RB, "run_capture", return_value=(-1, "")
             ), ThreadPoolExecutor(max_workers=2) as executor:
                 ran = BB_RB.App._poll_once(app, executor, info_cache, ios_retry_ts)

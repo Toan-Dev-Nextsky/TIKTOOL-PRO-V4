@@ -37,6 +37,13 @@ from tiktool_core import (
     restore_star_rating,
     validate_backup,
 )
+from ios_transport import (
+    HAS_PMD3,
+    PMD3_VERSION,
+    Pmd3Bridge,
+    UsbmuxClient,
+    is_tls_or_lockdown_error,
+)
 
 # Bound the on-screen history; the complete diagnostic log remains on disk.
 UI_LOG_MAX_LINES = 2000
@@ -528,20 +535,28 @@ def _make_webclip_mobileconfig(webclips):
 
 # ================== HELPER FUNCTIONS ==================
 def check_device_trust(udid):
-    """Kiểm tra Trust siêu tốc với timeout tối đa 0.5s"""
+    """Kiểm tra Trust siêu tốc với timeout tối đa 0.5s (có fallback pymobiledevice3)."""
     if udid in TRUSTED_CACHE:
         return True
 
     exe = which_tool("idevicepair")
-    if not exe: return False
-    try:
-        rc, _ = run_capture([exe, "-u", udid, "validate"], timeout=0.5)
-        is_ok = rc == 0
-        if is_ok:
+    if exe:
+        try:
+            rc, out = run_capture([exe, "-u", udid, "validate"], timeout=0.5)
+            if rc == 0:
+                TRUSTED_CACHE.add(udid)
+                return True
+            if not is_tls_or_lockdown_error(out):
+                return False
+        except Exception:
+            pass
+
+    if Pmd3Bridge.is_available():
+        ok, _ = Pmd3Bridge.check_or_pair_trust(udid, attempt_pair=False, timeout=2.0)
+        if ok:
             TRUSTED_CACHE.add(udid)
-        return is_ok
-    except Exception:
-        return False
+            return True
+    return False
 
 def run_stream(cmd_list, on_line=None, timeout=7200, cancel_check=None):
     result = PROCESS_RUNNER.run_stream(cmd_list, on_line=on_line, timeout=timeout, cancel_check=cancel_check)
@@ -553,7 +568,13 @@ def run_stream(cmd_list, on_line=None, timeout=7200, cancel_check=None):
     return returncode, list(result.lines[-200:])
 
 def poll_connected_udids(timeout=2):
-    """Đọc danh sách UDID đang cắm; trả None nếu idevice_id lỗi/timeout để không xóa nhầm cache."""
+    """Đọc danh sách UDID đang cắm qua usbmuxd TCP socket (<3ms, 0 subprocess);
+    fallback sang idevice_id -l nếu socket lỗi. Trả None khi cả 2 lỗi/timeout
+    để giữ nguyên cache."""
+    mux_udids = UsbmuxClient.list_usb_udids(timeout=min(float(timeout), 1.5))
+    if mux_udids is not None:
+        return mux_udids
+
     exe = which_tool("idevice_id")
     if not exe:
         return []
@@ -567,17 +588,19 @@ def get_connected_udids(timeout=2):
     return res if res is not None else []
 
 def query_activation_state(udid):
-    """Đọc trạng thái kích hoạt thật của thiết bị bằng `ideviceactivation state`."""
+    """Đọc trạng thái kích hoạt thật của thiết bị bằng `ideviceactivation state` (fallback pmd3)."""
     idevact = which_tool("ideviceactivation")
-    if not idevact:
-        return ""
-    rc, out = run_capture([idevact, "state", "-u", udid, "-b"], timeout=20)
-    if rc != 0:
-        return ""
-    for line in reversed((out or "").splitlines()):
-        token = line.strip()
-        if token:
-            return token
+    last_out = ""
+    if idevact:
+        rc, out = run_capture([idevact, "state", "-u", udid, "-b"], timeout=20)
+        last_out = out or ""
+        if rc == 0:
+            for line in reversed(last_out.splitlines()):
+                token = line.strip()
+                if token:
+                    return token
+    if Pmd3Bridge.is_available() and (not idevact or is_tls_or_lockdown_error(last_out)):
+        return Pmd3Bridge.query_activation_state(udid, timeout=10.0)
     return ""
 
 def activation_state_is_activated(state):
@@ -593,22 +616,35 @@ def activation_state_is_activated(state):
 
 def ideviceinfo_k(u, k):
     exe = which_tool("ideviceinfo")
-    if not exe: return ""
-    for _ in range(2):
-        rc, out = run_capture([exe, "-u", u, "--simple", "-k", k], timeout=1.0)
-        if rc == 0:
-            return out.strip()
-        time.sleep(0.1)
+    last_out = ""
+    if exe:
+        for _ in range(2):
+            rc, out = run_capture([exe, "-u", u, "--simple", "-k", k], timeout=1.0)
+            last_out = out or ""
+            if rc == 0:
+                return last_out.strip()
+            time.sleep(0.1)
+    if not exe or is_tls_or_lockdown_error(last_out):
+        if Pmd3Bridge.is_available():
+            val = Pmd3Bridge.get_device_value(u, k, timeout=2.5)
+            if val:
+                return val
+        basic = UsbmuxClient.query_lockdown_basic(u, keys=(k,), timeout=1.5)
+        if basic.get(k):
+            return basic[k].strip()
     return ""
 
 
 def get_device_storage_usage(u):
-    """Đọc dung lượng thực đang dùng trên iPhone qua com.apple.disk_usage (~0.14s/máy)."""
+    """Đọc dung lượng thực đang dùng trên iPhone qua com.apple.disk_usage (~0.14s/máy, fallback pmd3)."""
     exe = which_tool("ideviceinfo")
-    if not exe:
-        return None
-    rc, out = run_capture([exe, "-u", u, "-q", "com.apple.disk_usage"], timeout=2.0)
+    out = ""
+    rc = -1
+    if exe:
+        rc, out = run_capture([exe, "-u", u, "-q", "com.apple.disk_usage"], timeout=2.0)
     if rc != 0 or not out:
+        if Pmd3Bridge.is_available() and (not exe or is_tls_or_lockdown_error(out)):
+            return Pmd3Bridge.get_storage_usage(u, timeout=3.0)
         return None
     vals = {}
     for line in out.splitlines():
@@ -635,12 +671,21 @@ def get_device_storage_usage(u):
     }
 
 def pair_validate(udid, log_fn):
-    code, _ = run_stream(["idevicepair", "-u", udid, "validate"], on_line=lambda s, **_: log_fn(s))
-    if code != 0:
-        with PAIR_LOCK:
-            code2, _ = run_stream(["idevicepair", "-u", udid, "pair"], on_line=lambda s, **_: log_fn(s))
-            return code2 == 0
-    return True
+    code, lines1 = run_stream(["idevicepair", "-u", udid, "validate"], on_line=lambda s, **_: log_fn(s))
+    if code == 0:
+        return True
+    with PAIR_LOCK:
+        code2, lines2 = run_stream(["idevicepair", "-u", udid, "pair"], on_line=lambda s, **_: log_fn(s))
+        if code2 == 0:
+            return True
+        combined = "\n".join((lines1 or []) + (lines2 or []))
+        if Pmd3Bridge.is_available() and (which_tool("idevicepair") is None or is_tls_or_lockdown_error(combined)):
+            log_fn("⚡ [FALLBACK pmd3] Xác thực pairing qua pymobiledevice3 (TLS 1.3)...")
+            ok, msg = Pmd3Bridge.check_or_pair_trust(udid, attempt_pair=True, timeout=10.0)
+            if msg:
+                log_fn(msg)
+            return ok
+        return False
 
 # ================== PRO RESTORE CORE HELPERS ==================
 def verify_backup_layout(folder):
@@ -718,8 +763,20 @@ def uninstall_app_any(udid, bundle_ids, label_name, card, log_fn):
             
     for bid in bundle_ids:
         cmd = ["ideviceinstaller", "-u", udid, "uninstall", bid]
-        rc, _ = run_stream(cmd, on_line=on_output)
-        if rc == 0: ok = True; break
+        rc, out_lines = run_stream(cmd, on_line=on_output)
+        if rc == 0:
+            ok = True
+            break
+        if Pmd3Bridge.is_available() and (
+            which_tool("ideviceinstaller") is None
+            or is_tls_or_lockdown_error("\n".join(out_lines or []))
+        ):
+            log_fn(f"⚡ [FALLBACK pmd3] Gỡ {bid} qua pymobiledevice3...")
+            p_ok, p_msg = Pmd3Bridge.uninstall_app(udid, bid)
+            log_fn(p_msg, is_err=not p_ok)
+            if p_ok:
+                ok = True
+                break
     if card:
         if ok:
             card.set_pct(100)
@@ -2409,7 +2466,7 @@ class App(tk.Tk):
         return True
 
     def _set_language_locale_worker(self, udid, language_preset=None, operation_reserved=False):
-        """Hàm đặt ngôn ngữ chủ động bằng lệnh ios.exe qua USB"""
+        """Hàm đặt ngôn ngữ chủ động bằng lệnh ios.exe qua USB (fallback pymobiledevice3)."""
         task = "Set Language"
         row = self.rows.get(udid)
         if not LANG_SEMAPHORE.acquire(timeout=1):
@@ -2418,6 +2475,7 @@ class App(tk.Tk):
             LANG_SEMAPHORE.acquire()
         try:
             locale, lang = _parse_lang_preset(language_preset or DEFAULT_SETTINGS["langLocale"])
+            ios_ok, _ = _ios_usable()
             ios_exe = _fixed_ios_exe()
 
             if row:
@@ -2425,10 +2483,19 @@ class App(tk.Tk):
                 row.set_task(f"{task} 10%")
                 row.push_step(f"Đang đổi sang {lang}/{locale}...")
 
-            cmd = [ios_exe, "lang", f"--setlocale={locale}", f"--setlang={lang}", f"--udid={udid}", "--nojson"]
-            self.log(udid, "RUN: " + " ".join(cmd))
-            rc, out = run_capture(cmd)
-            self.log(udid, out or f"exit {rc}", is_err=(rc != 0))
+            rc = 1
+            if ios_ok:
+                cmd = [ios_exe, "lang", f"--setlocale={locale}", f"--setlang={lang}", f"--udid={udid}", "--nojson"]
+                self.log(udid, "RUN: " + " ".join(cmd))
+                rc, out = run_capture(cmd)
+                self.log(udid, out or f"exit {rc}", is_err=(rc != 0))
+
+            if rc != 0 and Pmd3Bridge.is_available():
+                self.log(udid, f"⚡ [FALLBACK pmd3] Đổi ngôn ngữ/vùng {lang}/{locale} qua pymobiledevice3...")
+                p_ok, p_out = Pmd3Bridge.set_language_and_locale(udid, locale, lang)
+                self.log(udid, p_out, is_err=not p_ok)
+                if p_ok:
+                    rc = 0
 
             if row:
                 if rc == 0:
@@ -2445,12 +2512,12 @@ class App(tk.Tk):
                 self.operations.end(udid, "language")
 
     def set_language_locale_all(self):
-        """Kích hoạt đổi ngôn ngữ cho tất cả thiết bị bằng lệnh ios.exe"""
+        """Kích hoạt đổi ngôn ngữ cho tất cả thiết bị bằng lệnh ios.exe hoặc pymobiledevice3."""
         if not self._require_license():
             return
         ok, msg = _ios_usable()
-        if not ok:
-            messagebox.showerror("Set Language/Locale", f"Không tìm thấy ios.exe hợp lệ.\n\n{msg}")
+        if not ok and not Pmd3Bridge.is_available():
+            messagebox.showerror("Set Language/Locale", f"Không tìm thấy ios.exe hợp lệ và không có pymobiledevice3.\n\n{msg}")
             return
         udids = self._available_udids()
         if not udids:
@@ -3267,7 +3334,7 @@ class App(tk.Tk):
         if not self._require_license():
             return
         exe = which_tool("idevicediagnostics")
-        if not exe:
+        if not exe and not Pmd3Bridge.is_available():
             messagebox.showerror("Khởi động lại", "Không tìm thấy công cụ idevicediagnostics.exe.")
             return
         udids = self._available_udids()
@@ -3295,7 +3362,7 @@ class App(tk.Tk):
         if not self._require_license():
             return
         exe = which_tool("idevicediagnostics")
-        if not exe:
+        if not exe and not Pmd3Bridge.is_available():
             messagebox.showerror("Tắt nguồn", "Không tìm thấy công cụ idevicediagnostics.exe.")
             return
         udids = self._available_udids()
@@ -3372,7 +3439,7 @@ class App(tk.Tk):
             POWER_SEMAPHORE.acquire()
         try:
             exe = which_tool("idevicediagnostics")
-            if not exe:
+            if not exe and not Pmd3Bridge.is_available():
                 self.log(udid, "Thiếu công cụ idevicediagnostics.exe", is_err=True)
                 if row:
                     row.push_step("Thiếu diagnostics tool")
@@ -3381,28 +3448,36 @@ class App(tk.Tk):
                 row.push_step("Đang khởi động lại...")
                 row.set_pct(30)
             self.log(udid, "Gửi lệnh khởi động lại thiết bị...")
-            cmd = [exe, "-u", udid, "restart"]
             rc, out = 1, ""
-            for attempt in range(1, 4):
-                rc, out = run_capture(cmd, timeout=15)
-                out = (out or "").strip()
-                if rc == 0:
+            if exe:
+                cmd = [exe, "-u", udid, "restart"]
+                for attempt in range(1, 4):
+                    rc, out = run_capture(cmd, timeout=15)
+                    out = (out or "").strip()
+                    if rc == 0:
+                        break
+                    low = out.lower()
+                    if attempt < 3 and (
+                        "lockdownd" in low
+                        or "could not connect" in low
+                        or "failed to connect" in low
+                        or "error code -5" in low
+                    ):
+                        self.log(
+                            udid,
+                            f"⚠️ Lockdownd đang bận khi gửi lệnh reboot, thử lại sau 2s (lần {attempt}/3)...",
+                            is_warn=True,
+                        )
+                        time.sleep(2)
+                        continue
                     break
-                low = out.lower()
-                if attempt < 3 and (
-                    "lockdownd" in low
-                    or "could not connect" in low
-                    or "failed to connect" in low
-                    or "error code -5" in low
-                ):
-                    self.log(
-                        udid,
-                        f"⚠️ Lockdownd đang bận khi gửi lệnh reboot, thử lại sau 2s (lần {attempt}/3)...",
-                        is_warn=True,
-                    )
-                    time.sleep(2)
-                    continue
-                break
+            if rc != 0 and Pmd3Bridge.is_available():
+                self.log(udid, "⚡ [FALLBACK pmd3] Gửi lệnh khởi động lại qua pymobiledevice3...")
+                p_ok, p_out = Pmd3Bridge.reboot(udid, timeout=15.0)
+                if p_ok:
+                    rc, out = 0, p_out
+                elif not out:
+                    out = p_out
             if rc == 0:
                 self.log(udid, "✓ Đã gửi lệnh khởi động lại.", is_ok=True)
                 if row:
@@ -3432,7 +3507,7 @@ class App(tk.Tk):
             POWER_SEMAPHORE.acquire()
         try:
             exe = which_tool("idevicediagnostics")
-            if not exe:
+            if not exe and not Pmd3Bridge.is_available():
                 self.log(udid, "Thiếu công cụ idevicediagnostics.exe", is_err=True)
                 if row:
                     row.push_step("Thiếu diagnostics tool")
@@ -3441,9 +3516,18 @@ class App(tk.Tk):
                 row.push_step("Đang tắt nguồn...")
                 row.set_pct(30)
             self.log(udid, "Gửi lệnh tắt nguồn thiết bị...")
-            cmd = [exe, "-u", udid, "shutdown"]
-            rc, out = run_capture(cmd, timeout=15)
-            out = (out or "").strip()
+            rc, out = 1, ""
+            if exe:
+                cmd = [exe, "-u", udid, "shutdown"]
+                rc, out = run_capture(cmd, timeout=15)
+                out = (out or "").strip()
+            if rc != 0 and Pmd3Bridge.is_available():
+                self.log(udid, "⚡ [FALLBACK pmd3] Gửi lệnh tắt nguồn qua pymobiledevice3...")
+                p_ok, p_out = Pmd3Bridge.shutdown(udid, timeout=15.0)
+                if p_ok:
+                    rc, out = 0, p_out
+                elif not out:
+                    out = p_out
             if rc == 0:
                 self.log(udid, "✓ Đã gửi lệnh tắt nguồn.", is_ok=True)
                 if row:
@@ -3514,22 +3598,30 @@ class App(tk.Tk):
         self.log(udid, "RUN: " + " ".join(cmd))
 
         activate_ok = False
+        last_out = ""
         _t_stage = time.monotonic()
-        for attempt in range(1, 4):
-            rc, out = run_capture(cmd)
-            self.log(udid, out or f"exit {rc}", is_err=(rc != 0))
+        if idevact:
+            for attempt in range(1, 4):
+                rc, out = run_capture(cmd)
+                last_out = out or ""
+                self.log(udid, out or f"exit {rc}", is_err=(rc != 0))
 
-            low = (out or "").lower()
-            activate_ok = (rc == 0) or ("already activated" in low) or ("device is already activated" in low)
-            if activate_ok:
-                break
+                low = last_out.lower()
+                activate_ok = (rc == 0) or ("already activated" in low) or ("device is already activated" in low)
+                if activate_ok:
+                    break
 
-            if attempt < 3 and ("lockdownd" in low or "could not connect" in low or "failed to connect" in low):
-                self.log(udid, f"⚠️ Lockdownd đang bận, thử lại sau 5s (lần {attempt}/3)...")
-                self._update_card_progress(udid, step=f"Đợi lockdownd ({attempt}/3)...")
-                time.sleep(5)
-            else:
-                break
+                if attempt < 3 and ("lockdownd" in low or "could not connect" in low or "failed to connect" in low):
+                    self.log(udid, f"⚠️ Lockdownd đang bận, thử lại sau 5s (lần {attempt}/3)...")
+                    self._update_card_progress(udid, step=f"Đợi lockdownd ({attempt}/3)...")
+                    time.sleep(5)
+                else:
+                    break
+        if not activate_ok and Pmd3Bridge.is_available() and (not idevact or is_tls_or_lockdown_error(last_out)):
+            self.log(udid, "⚡ [FALLBACK pmd3] Kích hoạt thiết bị qua pymobiledevice3...")
+            p_ok, p_msg = Pmd3Bridge.activate(udid, timeout=45.0)
+            self.log(udid, p_msg, is_err=not p_ok)
+            activate_ok = p_ok
         self.log(udid, f"⏱ Giai đoạn 1 Activate: {time.monotonic() - _t_stage:.1f}s")
 
         if not activate_ok:
@@ -3745,9 +3837,14 @@ class App(tk.Tk):
                     low3 = (_display_out or "").lower()
                     lang_ok = (rc3 == 0) or ('"language"' in low3) or ('"locale"' in low3) or ('"ok"' in low3) or ('supportedlanguages' in low3)
                     if not lang_ok:
-                        # Khi iPhone đổi ngôn ngữ, SpringBoard reload làm ngắt kết nối socket tạm thời
-                        # khiến lệnh phản hồi trễ; nhưng thực tế iPhone đã nhận lệnh và đổi xong
-                        self.log(udid, f"⚡ Lệnh đổi ngôn ngữ đã gửi (SpringBoard đang cập nhật: {_display_out or rc3}).")
+                        if Pmd3Bridge.is_available() and is_tls_or_lockdown_error(_display_out):
+                            self.log(udid, f"⚡ [FALLBACK pmd3] Đổi ngôn ngữ {lang}/{locale} qua pymobiledevice3...")
+                            p_ok, p_out = Pmd3Bridge.set_language_and_locale(udid, locale, lang)
+                            self.log(udid, p_out, is_err=not p_ok)
+                        else:
+                            # Khi iPhone đổi ngôn ngữ, SpringBoard reload làm ngắt kết nối socket tạm thời
+                            # khiến lệnh phản hồi trễ; nhưng thực tế iPhone đã nhận lệnh và đổi xong
+                            self.log(udid, f"⚡ Lệnh đổi ngôn ngữ đã gửi (SpringBoard đang cập nhật: {_display_out or rc3}).")
                 self.log(udid, f"⏱ Giai đoạn 3 Set Language: {time.monotonic() - _t_stage:.1f}s")
 
             # === KIỂM TRA LẠI LẦN CUỐI TRƯỚC KHI DÁM BÁO THÀNH CÔNG ===
@@ -4845,6 +4942,27 @@ class App(tk.Tk):
                 "trusted": False
             }
 
+        # Đọc trọn bộ thông tin + dung lượng chỉ trong 1 phiên lockdown (~90ms)
+        # thay vì spawn 7 tiến trình ideviceinfo.exe riêng lẻ.
+        vals, storage = ({}, None)
+        if Pmd3Bridge.is_available():
+            vals, storage = Pmd3Bridge.get_device_details(u, include_storage=True, timeout=3.0)
+
+        if vals:
+            ios_str = vals.get("ProductVersion", "")
+            dev_name = vals.get("DeviceName", "")
+            return {
+                "name": dev_name if dev_name else "iPhone",
+                "model": vals.get("ProductType", ""),
+                "ios": ios_str if ios_str else "?",
+                "ios_t": parse_ios_ver(ios_str),
+                "imei": vals.get("InternationalMobileEquipmentIdentity") or vals.get("IMEI") or "",
+                "sn": vals.get("SerialNumber", ""),
+                "ecid": vals.get("UniqueChipID", ""),
+                "storage": storage if storage is not None else get_device_storage_usage(u),
+                "trusted": True
+            }
+
         ios_str = ideviceinfo_k(u, "ProductVersion")
         dev_name = ideviceinfo_k(u, "DeviceName")
         return {
@@ -5159,7 +5277,7 @@ class App(tk.Tk):
         if self.active_restores:
             messagebox.showwarning("RESTORE ĐANG CHẠY", "Chờ đợt Restore hiện tại kết thúc trước khi chạy đợt mới.")
             return
-        if not which_tool("idevicediagnostics"):
+        if not which_tool("idevicediagnostics") and not Pmd3Bridge.is_available():
             messagebox.showerror("THIẾU CÔNG CỤ", "Cần idevicediagnostics.exe để khởi động lại máy sau khi cả đợt Restore kết thúc.")
             return
         # Xác định kho đích theo lựa chọn radio
@@ -5346,10 +5464,16 @@ class App(tk.Tk):
                     row.push_step(f"Sao lưu {pct}%")
 
             backup_job = create_backup_job(target_root, udid)
-            rc, _ = run_stream(
+            rc, bk_lines = run_stream(
                 ["idevicebackup2", "-u", udid, "backup", "--full", backup_job.job_root],
                 on_line=on_line,
             )
+            if rc != 0 and Pmd3Bridge.is_available() and (
+                which_tool("idevicebackup2") is None
+                or is_tls_or_lockdown_error("\n".join(bk_lines or []))
+            ):
+                self.log(udid, "⚡ [FALLBACK pmd3] Chuyển Backup sang pymobiledevice3 (TLS 1.3)...", is_warn=True)
+                rc, bk_lines = Pmd3Bridge.run_backup(udid, backup_job.job_root, on_line=on_line)
             created_default_dir = backup_job.output_path
 
             if rc == 0 and os.path.isdir(created_default_dir) and not verify_backup_layout(created_default_dir):
@@ -5688,6 +5812,18 @@ class App(tk.Tk):
                 return ""
 
             rc, last_lines = run_stream(cmd, on_line=on_line, cancel_check=disconnected_restore)
+            if rc != 0 and not disconnected_restore() and Pmd3Bridge.is_available() and (
+                which_tool("idevicebackup2") is None
+                or is_tls_or_lockdown_error("\n".join(last_lines or []))
+            ):
+                self.log(target_udid, "⚡ [FALLBACK pmd3] Chuyển Restore sang pymobiledevice3 (giữ nguyên --system --settings --remove --skip-apps)...", is_warn=True)
+                rc, last_lines = Pmd3Bridge.run_restore(
+                    target_udid,
+                    os.path.normpath(base_dir),
+                    src_name,
+                    no_reboot=(restore_batch is not None),
+                    on_line=on_line,
+                )
             self.log(target_udid, f"Restore kết thúc: exit {rc} | backup {src_name}", is_err=rc != 0)
             if rc == 0:
                 restore_ok = True
@@ -5708,9 +5844,19 @@ class App(tk.Tk):
                 if restore_batch is not None:
                     try:
                         self.log(target_udid, "Cả đợt đã kết thúc truyền dữ liệu. Gửi lệnh reboot.")
-                        reboot_rc, reboot_output = run_capture(
-                            [which_tool("idevicediagnostics"), "-u", target_udid, "restart"], timeout=15
-                        )
+                        diag_exe = which_tool("idevicediagnostics")
+                        reboot_rc, reboot_output = 1, ""
+                        if diag_exe:
+                            reboot_rc, reboot_output = run_capture(
+                                [diag_exe, "-u", target_udid, "restart"], timeout=15
+                            )
+                        if reboot_rc != 0 and Pmd3Bridge.is_available():
+                            self.log(target_udid, "⚡ [FALLBACK pmd3] Gửi lệnh reboot sau Restore qua pymobiledevice3...", is_warn=True)
+                            p_ok, p_out = Pmd3Bridge.reboot(target_udid, timeout=15.0)
+                            if p_ok:
+                                reboot_rc, reboot_output = 0, p_out
+                            elif not reboot_output:
+                                reboot_output = p_out
                         reboot_ok = reboot_rc == 0
                         if not reboot_ok:
                             self.log(target_udid, f"Restore đã xong nhưng lệnh reboot lỗi (exit {reboot_rc}): {reboot_output}. Cần khởi động lại iPhone thủ công.", is_err=True)

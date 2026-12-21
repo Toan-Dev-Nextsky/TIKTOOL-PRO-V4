@@ -2,6 +2,22 @@
 
 Tất cả những thay đổi và nâng cấp quan trọng của dự án được ghi nhận đầy đủ tại đây.
 
+## [Dual-Engine USB: socket `usbmuxd` + fallback `pymobiledevice3` v11.79.1] - 2026-12-21 (`fix/restore-system-flag-ios26`)
+
+- **Mục tiêu**: Học hỏi lớp giao tiếp USB hiệu năng cao từ `C:\git\iphonetool` (bỏ qua phần đóng gói `.zip` chậm và giữ nguyên bộ cờ Restore `--system --settings --remove --skip-apps` đặc trị iOS 26/27).
+- **Thay đổi**:
+  - [ios_transport.py](file:///c:/TIKTOOL%20PRO%20V4/ios_transport.py) *(mới)*:
+    - `UsbmuxClient` (`127.0.0.1:27015`): quét USB trực tiếp qua TCP plist (`ListDevices`, `ReadPairRecord`, `query_lockdown_basic`), 0 subprocess. Phân biệt `[]` (0 máy) và `None` (lỗi socket → fallback `idevice_id -l`, giữ nguyên cache).
+    - `Pmd3Bridge` (`pymobiledevice3` v11.79.1): đọc trọn bộ thông tin + `com.apple.disk_usage` trong 1 phiên lockdown duy nhất; kiểm tra `ld.paired` trước `validate_pairing()` (fix `SessionActiveError` trên v11+); cung cấp fallback TLS/lockdownd cho Trust/Pair, Info, Storage, Activation, Set Language (`com.apple.international` + `com.apple.language.changed`), Reboot/Shutdown, Uninstall, Backup và Restore (`system=True, settings=True, remove=True, skip_apps=True, copy=False`).
+    - Không copy chiêu ghi `com.apple.purplebuddy -> SetupDone=True` im lặng từ `iphonetool`; giữ nguyên `ios.exe prepare --skip-all` và vỏ Slim v3 Skip-Hello.
+  - [BB_RB.py](file:///c:/TIKTOOL%20PRO%20V4/BB_RB.py): tích hợp `UsbmuxClient` và `Pmd3Bridge` vào `poll_connected_udids`, `_build_info`, `check_device_trust`, `pair_validate`, `ideviceinfo_k`, `get_device_storage_usage`, `query_activation_state`, `uninstall_app_any`, `_set_language_locale_worker`, `set_language_locale_all`, `_reboot_worker`, `_shutdown_worker`, `_run_activate_stage1`, `_batch_activate_worker`, `_backup_worker`, và `_restore_worker`.
+  - [tests/test_ios_transport.py](file:///c:/TIKTOOL%20PRO%20V4/tests/test_ios_transport.py) *(mới, 10 test)* & [tests/test_app_workflows.py](file:///c:/TIKTOOL%20PRO%20V4/tests/test_app_workflows.py#L2417-L2423): bổ sung unit test và mock `UsbmuxClient.list_usb_udids` cho test timeout `idevice_id`.
+- **Kiểm chứng**:
+  - Đo thực tế trên máy thật: `usbmuxd` quét 14 máy USB **`2.91 ms`** (0 máy **`1.02 ms`**); `Pmd3Bridge` đọc full info + `com.apple.disk_usage` **`91.0 ms`**.
+  - `python -m py_compile ios_transport.py BB_RB.py tests/test_ios_transport.py` exit `0`.
+  - `python -m unittest discover -s tests` → **`191/191 OK` (`51.543s`)** (`settings.json` được sao lưu & khôi phục nguyên vẹn).
+- **Ghi chú kiểm chứng iOS 26.0 Beta (`23A5308g`)**: Đã test phôi riêng khớp đủ `ProductVersion=26.0`, `BuildVersion=23A5308g`, `chronicle=26.0`, `RestoreInfo=23A5308g` + cờ `--system`, nhưng bản Developer Beta vẫn bật màn Hello ở tầng `Setup.app` — đã dọn thư mục test tạm, giữ nguyên dàn chính thức `26.0.1 → 26.7.4+` và `27.0+`.
+
 ## [Thêm cờ `--system` cho Restore iOS 26.0/26.0.1] - 2026-12-20 (`fix/restore-system-flag-ios26`, commit `0f36a9e`)
 
 - **Nguyên nhân gốc**: Khi gọi `idevicebackup2 restore ... --settings --remove --skip-apps` thiếu cờ `--system` (`RestoreSystemFiles=false`), các máy **`iOS 26.0 / 26.0.1`** bỏ qua toàn bộ `HomeDomain` (`IconState.plist`, `purplebuddy.plist`, `Accounts3.sqlite`, `WebClips`), dẫn đến không nhận bố cục Slim v3, giữ Apple ID cũ và kẹt màn Hello (trong khi `26.5.2+` / `26.6.1` vẫn nạp bình thường).
