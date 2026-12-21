@@ -54,3 +54,16 @@ TIKTOOL PRO V4 (`BB_RB.py`) is a Windows Tkinter/ttk desktop application for man
   - Checks `ld.paired` before calling `validate_pairing()` to avoid `SessionActiveError` on `pymobiledevice3` v11+.
   - `Pmd3Bridge.run_restore` preserves `system=True, settings=True, remove=True, skip_apps=True, copy=False`.
   - Does NOT write `com.apple.purplebuddy -> SetupDone=True` during `activate()` (keep `ios.exe prepare --skip-all` and Slim v3 Skip-Hello shells).
+
+## Dual-Hub Group Restore (`Nhóm 1 TRÁI` / `Nhóm 2 PHẢI`, Updated 2026-12-21)
+- **Persistence (`settings.json`)**: `deviceGroups` (`{udid: "1" | "2"}`, default `"1"`) and `showGroups` (`bool`, default `True`).
+- **DeviceCard**:
+  - Compact top-row text (`Segoe UI 9 bold`, icon `9`), slot badge shows numeric only (`01`, `02`, ...) to prevent clipping `18/64GB`.
+  - Clickable group badge (`Nhóm 1` violet `#4C1D95`/`#E9D5FF`, `Nhóm 2` amber `#451A03`/`#FBBF24`) toggles `1 ⇄ 2` and saves immediately.
+  - `set_group_visible` checks `bool(winfo_manager())` (not `winfo_ismapped()`) so hide/show works cleanly even before window mapping.
+- **Restore Row (`row3_restore`, `height=38`, `place` layout)**:
+  - Uses `place` with `relwidth` (avoiding Tkinter `grid_remove` + `columnspan` stale column widths across repeated Show/Hide and fullscreen resizes).
+  - `Nhóm: Hiện` hides `btn_start_restore` and displays **`RESTORE NHÓM 1 TRÁI (N)`** (50%, violet gradient) and **`RESTORE NHÓM 2 PHẢI (N)`** (50%, amber gradient).
+  - `Nhóm: Ẩn` hides both group buttons and expands **`BẮT ĐẦU RESTORE PRO`** to 100% width; hides card group badges.
+  - Top-bar toggle button `btn_toggle_groups` (`Nhóm: Hiện` / `Nhóm: Ẩn`) sits next to `Tab phụ: Hiện`.
+- **Filtering & Backwards Compatibility**: `App._available_udids(group=None)` and `App.start_restore_all(group=None)` stay zero-arg compatible (and `_sync_cards` calls `App._update_restore_group_buttons(self)` and `App._get_device_group(self, u)` so `SimpleNamespace` unit-test fakes work).

@@ -267,6 +267,8 @@ DEFAULT_SETTINGS = {
     "hourlyRestoreCounts": {},
     "restoreDoneCount": 0,
     "showBackupIpaTabs": True,             # Ẩn/hiện tab Sao Lưu (gọn giao diện khi chỉ dùng Restore)
+    "showGroups": True,                    # Ẩn/hiện nút & badge Nhóm 1/Nhóm 2
+    "deviceGroups": {},                    # Ghim nhóm hub cho từng UDID: {udid: "1" | "2"}
 }
 
 def _ts(): return datetime.now().strftime("%H:%M:%S")
@@ -1049,13 +1051,13 @@ class DeviceCard(tk.Frame):
             ios_txt = f" • iOS {ios_ver}"
             ios_color = _ios_version_color(ios_ver)
 
-        self.lbl_icon = tk.Label(top_row, text=icon_char, font=(FONT_MDL2, 10), fg=icon_color, bg=COLOR_CARD_BG)
-        self.lbl_icon.pack(side="left", padx=(0, 5))
+        self.lbl_icon = tk.Label(top_row, text=icon_char, font=(FONT_MDL2, 9), fg=icon_color, bg=COLOR_CARD_BG)
+        self.lbl_icon.pack(side="left", padx=(0, 3))
 
-        self.lbl_top = tk.Label(top_row, text=title_txt, font=("Segoe UI", 10, "bold"), fg=title_color, bg=COLOR_CARD_BG, anchor="w")
+        self.lbl_top = tk.Label(top_row, text=title_txt, font=("Segoe UI", 9, "bold"), fg=title_color, bg=COLOR_CARD_BG, anchor="w")
         self.lbl_top.pack(side="left")
 
-        self.lbl_ios = tk.Label(top_row, text=ios_txt, font=("Segoe UI", 10, "bold"), fg=ios_color, bg=COLOR_CARD_BG, anchor="w")
+        self.lbl_ios = tk.Label(top_row, text=ios_txt, font=("Segoe UI", 9, "bold"), fg=ios_color, bg=COLOR_CARD_BG, anchor="w")
         self.lbl_ios.pack(side="left")
 
         # Slot Badge (Góc phải)
@@ -1064,6 +1066,24 @@ class DeviceCard(tk.Frame):
                                  highlightbackground=COLOR_BORDER_LIGHT, highlightthickness=1,
                                  padx=4, pady=0)
         self.lbl_slot.pack(side="right")
+
+        self.group = "1"
+        self.btn_group = tk.Button(
+            top_row,
+            text="Nhóm 1",
+            font=("Segoe UI", 8, "bold"),
+            fg="#E9D5FF",
+            bg="#4C1D95",
+            activebackground="#6D28D9",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            padx=5,
+            pady=0,
+            cursor="hand2",
+            command=self._trigger_toggle_group,
+        )
+        self.btn_group.pack(side="right", padx=(0, 3))
 
         st_txt, st_fg, st_bg, st_border = _format_storage_badge(info.get("storage") if is_trusted else None)
         self.lbl_storage = tk.Label(
@@ -1110,11 +1130,41 @@ class DeviceCard(tk.Frame):
         self.slot_num = slot_num
         if hasattr(self, "lbl_slot") and self.lbl_slot.winfo_exists():
             self.lbl_slot.config(
-                text=f"Slot {slot_num:02d}",
+                text=f"{slot_num:02d}",
                 fg=COLOR_TEXT_MUTED,
                 bg=COLOR_DISABLED,
                 highlightbackground=COLOR_BORDER_LIGHT,
             )
+
+    def set_group(self, group):
+        g = "2" if str(group) == "2" else "1"
+        self.group = g
+        if hasattr(self, "btn_group") and self.btn_group.winfo_exists():
+            if g == "2":
+                self.btn_group.config(
+                    text="Nhóm 2", fg="#FBBF24", bg="#451A03",
+                    activebackground="#B45309", activeforeground="#FFFFFF",
+                )
+            else:
+                self.btn_group.config(
+                    text="Nhóm 1", fg="#E9D5FF", bg="#4C1D95",
+                    activebackground="#6D28D9", activeforeground="#FFFFFF",
+                )
+
+    def set_group_visible(self, visible):
+        if not hasattr(self, "btn_group") or not self.btn_group.winfo_exists():
+            return
+        managed = bool(self.btn_group.winfo_manager())
+        if visible:
+            if not managed:
+                self.btn_group.pack(side="right", padx=(0, 3), after=self.lbl_slot)
+        else:
+            if managed:
+                self.btn_group.pack_forget()
+
+    def _trigger_toggle_group(self):
+        if self.app_ref and hasattr(self.app_ref, "_toggle_device_group"):
+            self.app_ref._toggle_device_group(self.udid)
 
     def _trigger_single_lang(self):
         if self.app_ref:
@@ -1580,6 +1630,7 @@ class App(tk.Tk):
         self.minsize(1180, 820)
 
         self.rows = {}
+        self.device_groups = {}
         self.lock = threading.Lock()
         self.last_json_mtime = 0
         self.pending_restore_map = []
@@ -1606,6 +1657,7 @@ class App(tk.Tk):
         self.var_custom_webclip_link = tk.StringVar(value=DEFAULT_SETTINGS["customWebclipLink"])
         self.var_custom_webclip_link2 = tk.StringVar(value=DEFAULT_SETTINGS["customWebclipLink2"])
         self.var_show_extra_tabs = tk.BooleanVar(value=DEFAULT_SETTINGS["showBackupIpaTabs"])  # Ẩn/hiện tab Sao Lưu
+        self.var_show_groups = tk.BooleanVar(value=DEFAULT_SETTINGS["showGroups"])  # Ẩn/hiện Nhóm 1/Nhóm 2
 
         # Theo dõi các tiến trình đang thực hiện để cảnh báo khi tắt app
         self.active_restores = set()
@@ -1735,6 +1787,23 @@ class App(tk.Tk):
             command=self._toggle_extra_tabs
         )
         self.btn_toggle_extra_tabs.pack(side="right", padx=(0, 8), ipady=2, ipadx=6)
+
+        # Nút bật/tắt hiển thị Nhóm 1 / Nhóm 2 (bấm lần 1 ẩn, lần 2 hiện lại)
+        self.btn_toggle_groups = tk.Button(
+            row1,
+            text="Nhóm: Hiện",
+            font=("Segoe UI", 8, "bold"),
+            bg=COLOR_BTN_ELEVATED,
+            activebackground=COLOR_WHITE_BORDER,
+            fg=COLOR_TEXT_MAIN,
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            highlightbackground=COLOR_BORDER_LIGHT,
+            highlightthickness=1,
+            command=self._toggle_groups_visibility,
+        )
+        self.btn_toggle_groups.pack(side="right", padx=(0, 5), ipady=2, ipadx=5)
 
         lbl_f1 = tk.Label(flow_badge, text="Activate", font=("Consolas", 8, "bold"), fg=COLOR_EMERALD_ACCENT, bg=COLOR_SUB_BG)
         lbl_f1.pack(side="left", padx=(6, 2), pady=2)
@@ -4432,8 +4501,14 @@ class App(tk.Tk):
         self.lbl_restore_done = tk.Label(self.box_restore_pill, text="Đã Restore: 0", font=("Segoe UI", 8, "bold"), fg=COLOR_EMERALD_ACCENT, bg=COLOR_EMERALD_BG)
         self.lbl_restore_done.pack(padx=6, pady=1)
 
+        row3_restore = tk.Frame(f, bg=COLOR_KHO_BG, height=38)
+        row3_restore.grid(row=3, column=0, columnspan=2, sticky="ew", padx=2, pady=(2, 2))
+        row3_restore.pack_propagate(False)
+        row3_restore.grid_propagate(False)
+        self.row3_restore = row3_restore
+
         self.btn_start_restore = GradientButton(
-            f,
+            row3_restore,
             text=f"{Icons.LIGHTNING}  BẮT ĐẦU RESTORE PRO",
             height=38,
             radius=6,
@@ -4443,7 +4518,33 @@ class App(tk.Tk):
             font=("Segoe UI", 10, "bold"),
             command=self.start_restore_all
         )
-        self.btn_start_restore.grid(row=3, column=0, columnspan=2, sticky="ew", padx=2, pady=(2, 2))
+
+        self.btn_restore_group1 = GradientButton(
+            row3_restore,
+            text=f"{Icons.LIGHTNING}  RESTORE NHÓM 1 TRÁI (0)",
+            height=38,
+            radius=6,
+            stops=[(0.0, "#7C3AED"), (0.5, "#6D28D9"), (1.0, "#9333EA")],
+            hover_stops=[(0.0, "#8B5CF6"), (0.5, "#7C3AED"), (1.0, "#A855F7")],
+            border_color="#C084FC",
+            font=("Segoe UI", 10, "bold"),
+            fg="#F5F3FF",
+            command=lambda: self.start_restore_all(group="1"),
+        )
+
+        self.btn_restore_group2 = GradientButton(
+            row3_restore,
+            text=f"{Icons.LIGHTNING}  RESTORE NHÓM 2 PHẢI (0)",
+            height=38,
+            radius=6,
+            stops=[(0.0, "#D97706"), (0.5, "#B45309"), (1.0, "#9A3412")],
+            hover_stops=[(0.0, "#F59E0B"), (0.5, "#D97706"), (1.0, "#C2410C")],
+            border_color="#FBBF24",
+            font=("Segoe UI", 10, "bold"),
+            fg="#FFFBEB",
+            command=lambda: self.start_restore_all(group="2"),
+        )
+        self._apply_groups_visibility()
 
         # Quét số lượng backup ban đầu
         self.after(500, self._on_store_switch)
@@ -4555,6 +4656,49 @@ class App(tk.Tk):
             if self.current_mode == "BACKUP":
                 self._switch_to_restore()
 
+    # ---------------- ẨN/HIỆN NHÓM 1 / NHÓM 2 ----------------
+    def _toggle_groups_visibility(self):
+        """Bấm lần 1 ẩn nút & badge Nhóm 1/2, bấm lần 2 hiện lại."""
+        self.var_show_groups.set(not self.var_show_groups.get())
+        self._apply_groups_visibility()
+        self._save_settings_from_ui()
+
+    def _apply_groups_visibility(self):
+        visible = bool(self.var_show_groups.get()) if hasattr(self, "var_show_groups") else True
+        if hasattr(self, "btn_toggle_groups") and self.btn_toggle_groups.winfo_exists():
+            if visible:
+                self.btn_toggle_groups.config(
+                    text="Nhóm: Hiện",
+                    bg=COLOR_BTN_ELEVATED,
+                    fg=COLOR_TEXT_MAIN,
+                )
+            else:
+                self.btn_toggle_groups.config(
+                    text="Nhóm: Ẩn",
+                    bg=COLOR_SUB_BG,
+                    fg=COLOR_CYAN_ACCENT,
+                )
+        row3 = getattr(self, "row3_restore", None)
+        if visible:
+            if hasattr(self, "btn_start_restore") and self.btn_start_restore.winfo_exists():
+                self.btn_start_restore.place_forget()
+            if hasattr(self, "btn_restore_group1") and self.btn_restore_group1.winfo_exists():
+                self.btn_restore_group1.place(relx=0.0, rely=0.0, relwidth=0.50, relheight=1.0, x=0, width=-3)
+            if hasattr(self, "btn_restore_group2") and self.btn_restore_group2.winfo_exists():
+                self.btn_restore_group2.place(relx=0.50, rely=0.0, relwidth=0.50, relheight=1.0, x=3, width=-3)
+        else:
+            if hasattr(self, "btn_restore_group1") and self.btn_restore_group1.winfo_exists():
+                self.btn_restore_group1.place_forget()
+            if hasattr(self, "btn_restore_group2") and self.btn_restore_group2.winfo_exists():
+                self.btn_restore_group2.place_forget()
+            if hasattr(self, "btn_start_restore") and self.btn_start_restore.winfo_exists():
+                self.btn_start_restore.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0, x=0, width=0)
+        if row3 is not None and row3.winfo_exists():
+            row3.update_idletasks()
+        for card in getattr(self, "rows", {}).values():
+            if hasattr(card, "set_group_visible"):
+                card.set_group_visible(visible)
+
     # ---------------- LOAD SETTINGS KHỞI ĐỘNG ----------------
     def _load_initial_settings(self):
         """Load settings.json ĐỒNG BỘ ngay khi khởi động để label paths hiển thị đúng
@@ -4603,11 +4747,25 @@ class App(tk.Tk):
             if "autoActivateAfterRestore" in data: self.var_auto_activate_after_restore.set(bool(data["autoActivateAfterRestore"]))
             if "autoWebclipAfterRestore" in data: self.var_auto_webclip_after_restore.set(bool(data["autoWebclipAfterRestore"]))
             if "active" in data and data["active"] in ("A", "B"): self.var_active_store.set(data["active"])
+            if isinstance(data.get("deviceGroups"), dict):
+                self.device_groups = {
+                    str(k): ("2" if str(v) == "2" else "1")
+                    for k, v in data["deviceGroups"].items()
+                }
+                for u, card in getattr(self, "rows", {}).items():
+                    if hasattr(card, "set_group"):
+                        card.set_group(App._get_device_group(self, u))
+                App._update_restore_group_buttons(self)
             if "showBackupIpaTabs" in data:
                 new_show_extra = bool(data["showBackupIpaTabs"])
                 if new_show_extra != self.var_show_extra_tabs.get():
                     self.var_show_extra_tabs.set(new_show_extra)
                     self._apply_extra_tabs_visibility()
+            if "showGroups" in data:
+                new_show_groups = bool(data["showGroups"])
+                if new_show_groups != self.var_show_groups.get():
+                    self.var_show_groups.set(new_show_groups)
+                    self._apply_groups_visibility()
             # Only load once so periodic sync does not overwrite edits in either field.
             if not getattr(self, "_webclip_link_loaded", False):
                 self.var_custom_webclip_link.set(data.get("customWebclipLink") or "")
@@ -4683,6 +4841,7 @@ class App(tk.Tk):
             data.pop("autoRebootIos27", None)
             data["active"] = self.var_active_store.get()
             data["showBackupIpaTabs"] = self.var_show_extra_tabs.get()
+            data["showGroups"] = self.var_show_groups.get()
             data["customWebclipLink"] = self.var_custom_webclip_link.get().strip()
             data["customWebclipLink2"] = self.var_custom_webclip_link2.get().strip()
             data["dailyRestoreDate"] = self.daily_restore_date
@@ -4690,6 +4849,7 @@ class App(tk.Tk):
             data["hourlyRestoreDate"] = self.hourly_restore_stats.date
             data["hourlyRestoreCounts"] = self.hourly_restore_stats.snapshot()
             data["restoreDoneCount"] = self.restore_done_count
+            data["deviceGroups"] = dict(getattr(self, "device_groups", {}))
             data.pop("performanceStatsHidden", None)
 
             _write_json_atomic(SETTINGS_FP, data)
@@ -5111,19 +5271,55 @@ class App(tk.Tk):
             card.grid_forget()
             card.grid(row=r, column=c, padx=4, pady=3, sticky="ew")
 
-    def _available_udids(self):
+    def _get_device_group(self, udid):
+        groups = getattr(self, "device_groups", None) or {}
+        return "2" if str(groups.get(udid, "1")) == "2" else "1"
+
+    def _toggle_device_group(self, udid):
+        if not hasattr(self, "device_groups") or not isinstance(self.device_groups, dict):
+            self.device_groups = {}
+        new_group = "2" if self._get_device_group(udid) == "1" else "1"
+        self.device_groups[udid] = new_group
+        card = getattr(self, "rows", {}).get(udid)
+        if card is not None and hasattr(card, "set_group"):
+            card.set_group(new_group)
+        self._update_restore_group_buttons()
+        self._save_settings_from_ui()
+        self.log(udid, f"Đã chuyển máy sang Nhóm {new_group}.")
+
+    def _update_restore_group_buttons(self):
+        hidden = getattr(self, "_reboot_hidden_cards", ())
+        n1 = 0
+        n2 = 0
+        for udid in getattr(self, "rows", {}):
+            if udid in hidden:
+                continue
+            if App._get_device_group(self, udid) == "2":
+                n2 += 1
+            else:
+                n1 += 1
+        if hasattr(self, "btn_restore_group1") and self.btn_restore_group1.winfo_exists():
+            self.btn_restore_group1.config(text=f"{Icons.LIGHTNING}  RESTORE NHÓM 1 TRÁI ({n1})")
+        if hasattr(self, "btn_restore_group2") and self.btn_restore_group2.winfo_exists():
+            self.btn_restore_group2.config(text=f"{Icons.LIGHTNING}  RESTORE NHÓM 2 PHẢI ({n2})")
+
+    def _available_udids(self, group=None):
         """Máy thật sự sẵn sàng cho thao tác hàng loạt: đang có trên USB và không
         trong khoá reboot. Thẻ của máy vừa Restore/reboot (kể cả đã rút ra, đang
         ẩn) vẫn nằm trong self.rows nên phải lọc, tránh phân bổ/chạy lệnh vào máy ma
-        hoặc Restore đè lên máy vừa nạp xong."""
+        hoặc Restore đè lên máy vừa nạp xong. Khi truyền group='1'|'2', chỉ lấy máy
+        thuộc đúng nhóm đó (hỗ trợ chạy tách từng cục Hub USB)."""
         hidden = getattr(self, "_reboot_hidden_cards", ())
+        target_group = ("2" if str(group) == "2" else "1") if group is not None else None
         ready = []
         skipped = 0
         for udid in list(self.rows.keys()):
             if udid in hidden or self.reboot_tracker.is_waiting(udid):
                 skipped += 1
-            else:
-                ready.append(udid)
+                continue
+            if target_group is not None and App._get_device_group(self, udid) != target_group:
+                continue
+            ready.append(udid)
         if skipped:
             self.log("SYSTEM", f"Bỏ qua {skipped} máy đang khởi động lại / chưa cắm lại.", is_warn=True)
         return ready
@@ -5181,9 +5377,13 @@ class App(tk.Tk):
                 if udid not in self.rows:
                     info = info_results.get(udid) or self._build_info(udid, is_trusted=False)
                     card = DeviceCard(self.grid_container, udid, info, app_ref=self)
+                    if hasattr(card, "set_group"):
+                        card.set_group(App._get_device_group(self, udid))
+                    if hasattr(card, "set_group_visible") and hasattr(self, "var_show_groups"):
+                        card.set_group_visible(bool(self.var_show_groups.get()))
                     self.rows[udid] = card
                     need_relayout = True
-                    self.log(udid, f"Kết nối: {info['name']} • iOS {info['ios']}")
+                    self.log(udid, f"Kết nối: {info['name']} • iOS {info['ios']} [Nhóm {App._get_device_group(self, udid)}]")
                 else:
                     card = self.rows[udid]
                     if is_locked_reboot:
@@ -5223,6 +5423,7 @@ class App(tk.Tk):
                     if _is_heavy_storage(card_info.get("storage")):
                         idle_heavy_cnt += 1
             App._update_clean_heavy_button(self, idle_heavy_cnt)
+            App._update_restore_group_buttons(self)
 
             dev_cnt = len(self.rows)
             # Thẻ của máy đang reboot vẫn được giữ lại, nhưng bộ đếm phải phản ánh
@@ -5522,15 +5723,23 @@ class App(tk.Tk):
                 self.operations.end(udid, "backup")
 
     # ================== WORKER RESTORE PRO ==================
-    def start_restore_all(self):
+    def start_restore_all(self, group=None):
         if not self._require_license():
             return
         if getattr(self, "active_restores", None):
             messagebox.showwarning("RESTORE ĐANG CHẠY", "Chờ đợt Restore hiện tại kết thúc trước khi chạy đợt mới.")
             return
-        available = self._available_udids()
+        group_key = ("2" if str(group) == "2" else "1") if group is not None else None
+        available = self._available_udids() if group_key is None else self._available_udids(group=group_key)
         if not available:
-            messagebox.showwarning("CẢNH BÁO", "Không có thiết bị kết nối sẵn sàng (máy đợt trước có thể đang khởi động lại)!")
+            if group_key is not None:
+                messagebox.showwarning(
+                    "CẢNH BÁO",
+                    f"Không có máy Nhóm {group_key} nào đang sẵn sàng để Restore!\n"
+                    f"Hãy bấm nút 'Nhóm 1 / Nhóm 2' trên từng thẻ thiết bị để gán máy vào Nhóm {group_key}.",
+                )
+            else:
+                messagebox.showwarning("CẢNH BÁO", "Không có thiết bị kết nối sẵn sàng (máy đợt trước có thể đang khởi động lại)!")
             return
         
         # Xác định kho nguồn / kho đích theo lựa chọn radio
@@ -5698,7 +5907,8 @@ class App(tk.Tk):
             messagebox.showerror("LỖI", f"Không ghép được bản backup nào tương thích cho các thiết bị đã Trust!")
             return
 
-        self.log("SYSTEM", f"Restore chuyển kho: {src_label} ➜ {'B' if src_label == 'A' else 'A'} | {len(all_bks)} bản backup | {len(self.pending_restore_map)} máy ghép nối")
+        group_note = f" | Nhóm {group_key}" if group_key is not None else ""
+        self.log("SYSTEM", f"Restore chuyển kho: {src_label} ➜ {'B' if src_label == 'A' else 'A'}{group_note} | {len(all_bks)} bản backup | {len(self.pending_restore_map)} máy ghép nối")
         self._show_confirm_frame(confirm_items)
 
     def _restore_worker(self, target_udid, backup_folder_full, target_after_restore, source_store="A",

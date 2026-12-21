@@ -2,6 +2,23 @@
 
 Tất cả những thay đổi và nâng cấp quan trọng của dự án được ghi nhận đầy đủ tại đây.
 
+## [Restore theo nhóm 2 Hub USB (`Nhóm 1 TRÁI` / `Nhóm 2 PHẢI`)] - 2026-12-21 (`fix/restore-system-flag-ios26`)
+
+- **Mục tiêu**: Hỗ trợ 2 cục Hub USB chạy Restore tách riêng không phải tắt/bật nguồn từng hub.
+- **Thay đổi**:
+  - [BB_RB.py](file:///c:/TIKTOOL%20PRO%20V4/BB_RB.py):
+    - Lưu nhóm theo UDID (`deviceGroups: {udid: "1" | "2"}`) và trạng thái ẩn/hiện (`showGroups`) trong `settings.json`.
+    - Trên `DeviceCard`: thêm nút đổi nhanh **`Nhóm 1`** (tím `#4C1D95`/`#E9D5FF`) ⇄ **`Nhóm 2`** (cam vàng `#451A03`/`#FBBF24`); thu gọn dòng tiêu đề `iPhone • iOS ...` (`Segoe UI 9 bold`), bỏ chữ `Slot ` (`01`, `02`, ...) để hết cắn chữ `18/64GB`.
+    - Hàng nút Restore (`row3_restore`, dùng **`place` theo `relwidth`** để không bị lỗi nhớ độ rộng cột của `grid` khi bấm Hiện/Ẩn hoặc full màn):
+      - **`Nhóm: Hiện`**: ẩn nút tổng, hiện **`⚡ RESTORE NHÓM 1 TRÁI (N)`** (50%, gradient tím) và **`⚡ RESTORE NHÓM 2 PHẢI (N)`** (50%, gradient cam vàng).
+      - **`Nhóm: Ẩn`**: ẩn 2 nút nhóm & badge thẻ, giãn nút **`⚡ BẮT ĐẦU RESTORE PRO`** full **100%** chiều ngang.
+    - Thêm nút **`Nhóm: Hiện` / `Nhóm: Ẩn`** cạnh `Tab phụ: Hiện` trên thanh trên cùng.
+    - `_available_udids(group=None)` và `start_restore_all(group=None)` giữ tương thích ngược 0 tham số; gọi qua `App._update_restore_group_buttons(self)` / `App._get_device_group(self, u)` để tương thích test `SimpleNamespace`.
+  - [tests/test_restore_groups.py](file:///c:/TIKTOOL%20PRO%20V4/tests/test_restore_groups.py) *(mới, 4 test)*: kiểm tra lọc theo nhóm + bỏ qua máy reboot, toggle `Nhóm 1`/`Nhóm 2` + lưu settings, cảnh báo khi nhóm trống, và hiển thị/ẩn badge `DeviceCard`.
+- **Kiểm chứng**:
+  - `python -m py_compile BB_RB.py tests/test_restore_groups.py` exit `0`.
+  - `tests.test_restore_groups` **`4/4 OK`**, test layout Tk `50_50_AND_100_TOGGLE_OK` ở `1200px` & `1920px`, full suite trước đó **`195/195 OK`** (`settings.json` không commit).
+
 ## [Dual-Engine USB: socket `usbmuxd` + fallback `pymobiledevice3` v11.79.1] - 2026-12-21 (`fix/restore-system-flag-ios26`)
 
 - **Mục tiêu**: Học hỏi lớp giao tiếp USB hiệu năng cao từ `C:\git\iphonetool` (bỏ qua phần đóng gói `.zip` chậm và giữ nguyên bộ cờ Restore `--system --settings --remove --skip-apps` đặc trị iOS 26/27).
