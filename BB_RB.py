@@ -213,12 +213,6 @@ AUTO_ACTIVATE_READY_CHECKS = 30
 AUTO_ACTIVATE_READY_INTERVAL_SECONDS = 3
 AUTO_ACTIVATE_STABLE_SAMPLES = 3
 AUTO_ACTIVATE_LOCKDOWN_TIMEOUT = 30
-POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL = 2.0
-POST_RESTORE_IOS27_REBOOT_MAX_CHECKS = 90
-POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS = 35.0
-POST_RESTORE_IOS27_MIN_SETTLE_SECONDS = 15.0
-POST_RESTORE_IOS27_APP_READY_MAX_WAIT_SECONDS = 35.0
-POST_RESTORE_IOS27_APP_CHECK_MIN_RETRY_SECONDS = 6.0
 # Sau Restore + Reboot, dịch vụ MCInstall/profiled trên iOS có thể cần ~170-185s mới sẵn sàng.
 # Dùng timeout ngắn (12s) ở các lần thử đầu để bắt nhịp ngay khi iOS mở khóa thay vì treo kịch 30s x 2,
 # vẫn giữ tổng ngân sách chờ ~93s (tương đương 30s x 3) với lần cuối 25s cho USB tải nặng.
@@ -255,8 +249,6 @@ DEFAULT_SETTINGS = {
     "setLangAfterActive": True,           # Đặt ngôn ngữ tự động sau khi Batch Activate
     "autoActivateAfterRestore": True,      # Tự động Activate ngay sau khi Restore xong
     "autoWebclipAfterRestore": False,      # Tự tạo Web App rồi Activate sau khi Restore xong
-    "autoBlockUpdateAfterRestore": False,  # Tự gửi Chặn Update iOS rồi Activate sau khi Restore xong
-    "autoRebootIos27": False,              # Tự khởi động lại máy iOS 27+ sau Restore (chỉ khi tắt Auto Activate)
     "active": "A",                        # Kho nguồn mặc định: "A" (A->B) hoặc "B" (B->A)
     "customWebclipLink": "",                      # Để trống, người dùng tự nhập link
     "customWebclipLink2": "",
@@ -266,6 +258,7 @@ DEFAULT_SETTINGS = {
     "hourlyRestoreCounts": {},
     "restoreDoneCount": 0,
     "showBackupIpaTabs": True,             # Ẩn/hiện tab Sao Lưu (gọn giao diện khi chỉ dùng Restore)
+    "deviceGroups": {},                    # Ghim nhóm hub cho từng UDID: {udid: "1" | "2"}
 }
 
 def _ts(): return datetime.now().strftime("%H:%M:%S")
@@ -710,38 +703,6 @@ def uninstall_app_any(udid, bundle_ids, label_name, card, log_fn):
     return ok
 
 
-ALL_TIKTOK_BUNDLE_IDS = tuple(BIDS_TIKTOK + BIDS_TIKTOK_LITE + BIDS_TIKTOK_PRO)
-
-
-def parse_installed_bundle_ids(output):
-    """Phân tích đầu ra `ideviceinstaller list` thành tập bundle ID chữ thường."""
-    installed = set()
-    for ln in (output or "").splitlines():
-        raw = ln.strip()
-        if not raw:
-            continue
-        bid = raw.split(",", 1)[0].split(" - ", 1)[0].strip().lower()
-        if not bid or bid == "cfbundleidentifier":
-            continue
-        installed.add(bid)
-    return installed
-
-
-def check_ios27_post_restore_ready(udid, timeout=8):
-    """Kiểm tra `installd` trên iOS 27 đã mở cổng và nhìn thấy gói TikTok hay chưa."""
-    inst_exe = which_tool("ideviceinstaller")
-    if not inst_exe:
-        return True, "không có ideviceinstaller; dùng mốc ổn định"
-    rc, out = run_capture([inst_exe, "-u", udid, "list"], timeout=timeout)
-    if rc != 0:
-        return False, f"installd chưa sẵn sàng (rc={rc})"
-    installed = parse_installed_bundle_ids(out)
-    for bid in ALL_TIKTOK_BUNDLE_IDS:
-        if bid.lower() in installed:
-            return True, f"installd thấy {bid}"
-    return False, "installd chưa thấy gói TikTok"
-
-
 # ================== THANH TIẾN TRÌNH GRADIENT HIỆN ĐẠI ==================
 class GradientProgressBar(tk.Canvas):
     def __init__(self, master, height=8, trough_color=COLOR_INNER_DARK,
@@ -1007,13 +968,13 @@ class DeviceCard(tk.Frame):
             ios_txt = f" • iOS {ios_ver}"
             ios_color = _ios_version_color(ios_ver)
 
-        self.lbl_icon = tk.Label(top_row, text=icon_char, font=(FONT_MDL2, 10), fg=icon_color, bg=COLOR_CARD_BG)
-        self.lbl_icon.pack(side="left", padx=(0, 5))
+        self.lbl_icon = tk.Label(top_row, text=icon_char, font=(FONT_MDL2, 9), fg=icon_color, bg=COLOR_CARD_BG)
+        self.lbl_icon.pack(side="left", padx=(0, 3))
 
-        self.lbl_top = tk.Label(top_row, text=title_txt, font=("Segoe UI", 10, "bold"), fg=title_color, bg=COLOR_CARD_BG, anchor="w")
+        self.lbl_top = tk.Label(top_row, text=title_txt, font=("Segoe UI", 9, "bold"), fg=title_color, bg=COLOR_CARD_BG, anchor="w")
         self.lbl_top.pack(side="left")
 
-        self.lbl_ios = tk.Label(top_row, text=ios_txt, font=("Segoe UI", 10, "bold"), fg=ios_color, bg=COLOR_CARD_BG, anchor="w")
+        self.lbl_ios = tk.Label(top_row, text=ios_txt, font=("Segoe UI", 9, "bold"), fg=ios_color, bg=COLOR_CARD_BG, anchor="w")
         self.lbl_ios.pack(side="left")
 
         # Slot Badge (Góc phải)
@@ -1022,6 +983,24 @@ class DeviceCard(tk.Frame):
                                  highlightbackground=COLOR_BORDER_LIGHT, highlightthickness=1,
                                  padx=4, pady=0)
         self.lbl_slot.pack(side="right")
+
+        self.group = "1"
+        self.btn_group = tk.Button(
+            top_row,
+            text="Nhóm 1",
+            font=("Segoe UI", 8, "bold"),
+            fg="#E9D5FF",
+            bg="#4C1D95",
+            activebackground="#6D28D9",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            padx=5,
+            pady=0,
+            cursor="hand2",
+            command=self._trigger_toggle_group,
+        )
+        self.btn_group.pack(side="right", padx=(0, 3))
 
         st_txt, st_fg, st_bg, st_border = _format_storage_badge(info.get("storage") if is_trusted else None)
         self.lbl_storage = tk.Label(
@@ -1068,11 +1047,30 @@ class DeviceCard(tk.Frame):
         self.slot_num = slot_num
         if hasattr(self, "lbl_slot") and self.lbl_slot.winfo_exists():
             self.lbl_slot.config(
-                text=f"Slot {slot_num:02d}",
+                text=f"{slot_num:02d}",
                 fg=COLOR_TEXT_MUTED,
                 bg=COLOR_DISABLED,
                 highlightbackground=COLOR_BORDER_LIGHT,
             )
+
+    def set_group(self, group):
+        g = "2" if str(group) == "2" else "1"
+        self.group = g
+        if hasattr(self, "btn_group") and self.btn_group.winfo_exists():
+            if g == "2":
+                self.btn_group.config(
+                    text="Nhóm 2", fg="#FBBF24", bg="#451A03",
+                    activebackground="#B45309", activeforeground="#FFFFFF",
+                )
+            else:
+                self.btn_group.config(
+                    text="Nhóm 1", fg="#E9D5FF", bg="#4C1D95",
+                    activebackground="#6D28D9", activeforeground="#FFFFFF",
+                )
+
+    def _trigger_toggle_group(self):
+        if self.app_ref and hasattr(self.app_ref, "_toggle_device_group"):
+            self.app_ref._toggle_device_group(self.udid)
 
     def _trigger_single_lang(self):
         if self.app_ref:
@@ -1525,7 +1523,6 @@ class App(tk.Tk):
         self.operations = OperationRegistry()
         self.reboot_tracker = RebootTracker()
         self._reboot_hidden_cards = set()
-        self._reboot_reconnected_at = {}
         self.process_runner = PROCESS_RUNNER
         self.log_file_lock = threading.Lock()
         self.log_file_path = os.path.join(
@@ -1539,6 +1536,7 @@ class App(tk.Tk):
         self.minsize(1180, 820)
 
         self.rows = {}
+        self.device_groups = {}
         self.lock = threading.Lock()
         self.last_json_mtime = 0
         self.pending_restore_map = []
@@ -1561,8 +1559,6 @@ class App(tk.Tk):
         self.var_set_lang_after_active = tk.BooleanVar(value=DEFAULT_SETTINGS["setLangAfterActive"])
         self.var_auto_activate_after_restore = tk.BooleanVar(value=DEFAULT_SETTINGS["autoActivateAfterRestore"])
         self.var_auto_webclip_after_restore = tk.BooleanVar(value=DEFAULT_SETTINGS["autoWebclipAfterRestore"])
-        self.var_auto_block_update_after_restore = tk.BooleanVar(value=DEFAULT_SETTINGS["autoBlockUpdateAfterRestore"])
-        self.var_auto_reboot_ios27 = tk.BooleanVar(value=DEFAULT_SETTINGS["autoRebootIos27"])
         self.var_active_store = tk.StringVar(value="A")  # Kho nguồn: A hoặc B
         self.var_custom_webclip_link = tk.StringVar(value=DEFAULT_SETTINGS["customWebclipLink"])
         self.var_custom_webclip_link2 = tk.StringVar(value=DEFAULT_SETTINGS["customWebclipLink2"])
@@ -2282,7 +2278,7 @@ class App(tk.Tk):
         )
         self.lbl_log_dev_info.pack(side="left", padx=(5, 0))
 
-        # Cột phải thanh tiêu đề log: Dọn máy đỏ + Checkbox Tự Reboot iOS 27 + Nút Reboot nhanh thủ công
+        # Cột phải thanh tiêu đề log: Dọn máy đỏ
         frame_ios27_ctrl = tk.Frame(frame_log_head, bg=COLOR_PANEL_BG)
         frame_ios27_ctrl.grid(row=0, column=2, sticky="e", padx=8, pady=1)
 
@@ -2306,56 +2302,7 @@ class App(tk.Tk):
             state="disabled",
             command=self.batch_clean_heavy_devices,
         )
-        self.btn_clean_heavy.pack(side="left", padx=(0, 6))
-
-        self.chk_auto_reboot_ios27 = tk.Checkbutton(
-            frame_ios27_ctrl,
-            text="Tự Reboot iOS 27",
-            font=("Segoe UI", 8, "bold"),
-            fg=COLOR_IOS_27_ACCENT,
-            bg=COLOR_PANEL_BG,
-            selectcolor=COLOR_SUB_BG,
-            activebackground=COLOR_PANEL_BG,
-            activeforeground=COLOR_TEXT_WHITE,
-            cursor="hand2",
-            variable=self.var_auto_reboot_ios27,
-            command=self._save_settings_from_ui,
-        )
-        self.chk_auto_reboot_ios27.pack(side="left", padx=(0, 6))
-
-        self._reboot_ios27_state = (False, 0)
-        self.btn_reboot_ios27 = tk.Button(
-            frame_ios27_ctrl,
-            text="↻ Reboot iOS 27 (0)",
-            font=("Segoe UI", 8, "bold"),
-            fg=COLOR_TEXT_DIM,
-            disabledforeground=COLOR_TEXT_DIM,
-            bg=COLOR_SUB_BG,
-            activebackground=COLOR_WHITE_BORDER,
-            activeforeground=COLOR_TEXT_WHITE,
-            relief="flat",
-            bd=0,
-            cursor="arrow",
-            highlightbackground=COLOR_BORDER_LIGHT,
-            highlightthickness=1,
-            padx=8,
-            pady=1,
-            state="disabled",
-            command=self.batch_reboot_ios27,
-        )
-        self.btn_reboot_ios27.pack(side="left")
-        self.btn_reboot_ios27.bind(
-            "<Enter>",
-            lambda _e: self.btn_reboot_ios27.config(bg="#334155", fg="#FDE68A")
-            if getattr(self, "_reboot_ios27_state", (False, 0))[0]
-            else None,
-        )
-        self.btn_reboot_ios27.bind(
-            "<Leave>",
-            lambda _e: self.btn_reboot_ios27.config(bg=COLOR_BTN_ELEVATED, fg=COLOR_IOS_27_ACCENT)
-            if getattr(self, "_reboot_ios27_state", (False, 0))[0]
-            else None,
-        )
+        self.btn_clean_heavy.pack(side="left")
 
         self.txt_log = tk.Text(frame_log, font=("Consolas", 10), bg=COLOR_CONSOLE_BG, fg="#CBD5E1", bd=0, highlightthickness=0, insertbackground=COLOR_CYAN_ACCENT, selectbackground=COLOR_CYAN_MAIN, selectforeground="#FFFFFF")
         self.txt_log.pack(fill="both", expand=True, padx=6, pady=4)
@@ -3113,17 +3060,6 @@ class App(tk.Tk):
             return "reboot"
         return None
 
-    def _idle_ios27_udids_unlocked(self, now=None):
-        """Trả về danh sách UDID đang chạy iOS 27+ và hoàn toàn nhàn rỗi."""
-        ready = []
-        for udid, card in getattr(self, "rows", {}).items():
-            if App._device_busy_reason_unlocked(self, udid, now=now) is not None:
-                continue
-            info = getattr(card, "info", {}) or {}
-            if parse_ios_ver(str(info.get("ios", "") or ""))[0] >= 27:
-                ready.append(udid)
-        return ready
-
     def _idle_heavy_udids_unlocked(self, now=None):
         """Trả về danh sách UDID đang báo dung lượng đỏ (nặng) và hoàn toàn nhàn rỗi."""
         ready = []
@@ -3341,308 +3277,6 @@ class App(tk.Tk):
             else:
                 rem_heavy = len(App._idle_heavy_udids_unlocked(self))
             App._update_clean_heavy_button(self, rem_heavy)
-
-    def _update_reboot_ios27_button(self, count):
-        btn = getattr(self, "btn_reboot_ios27", None)
-        if btn is None:
-            return
-        if hasattr(self, "_is_ui_thread") and not self._is_ui_thread():
-            if hasattr(self, "_post_ui"):
-                self._post_ui(self._update_reboot_ios27_button, count)
-            return
-        count = max(0, int(count))
-        enabled = count > 0
-        state_key = (enabled, count)
-        if getattr(self, "_reboot_ios27_state", None) == state_key:
-            return
-        self._reboot_ios27_state = state_key
-        try:
-            if not btn.winfo_exists():
-                return
-            if enabled:
-                btn.config(
-                    text=f"↻ Reboot iOS 27 ({count})",
-                    state="normal",
-                    fg=COLOR_IOS_27_ACCENT,
-                    bg=COLOR_BTN_ELEVATED,
-                    highlightbackground=COLOR_IOS_27_ACCENT,
-                    cursor="hand2",
-                )
-            else:
-                btn.config(
-                    text="↻ Reboot iOS 27 (0)",
-                    state="disabled",
-                    fg=COLOR_TEXT_DIM,
-                    bg=COLOR_SUB_BG,
-                    highlightbackground=COLOR_BORDER_LIGHT,
-                    cursor="arrow",
-                )
-        except Exception:
-            pass
-
-    def batch_reboot_ios27(self):
-        """Khởi động lại đồng loạt tất cả thiết bị iOS 27+ đang nhàn rỗi (không đụng iOS 26 hay máy đang bận)."""
-        if not self._require_license():
-            return False
-        exe = which_tool("idevicediagnostics")
-        if not exe:
-            messagebox.showerror("Khởi động lại iOS 27", "Không tìm thấy công cụ idevicediagnostics.exe.")
-            return False
-        lock = getattr(self, "lock", None)
-        if lock is not None:
-            with lock:
-                targets = App._idle_ios27_udids_unlocked(self)
-        else:
-            targets = App._idle_ios27_udids_unlocked(self)
-        if not targets:
-            App._update_reboot_ios27_button(self, 0)
-            self.log("SYSTEM", "Không có thiết bị iOS 27+ nào đang nhàn rỗi để Reboot.", is_warn=True)
-            return False
-        self.log("SYSTEM", f"Bắt đầu khởi động lại {len(targets)} thiết bị iOS 27+...")
-        started = 0
-        for udid in targets:
-            if self._launch_power_worker(udid, "restart", "reboot", self._reboot_worker):
-                started += 1
-        App._update_reboot_ios27_button(self, len(targets) - started)
-        if started == 0:
-            self.log("SYSTEM", "Tất cả các máy iOS 27+ đều đang bận thao tác khác.", is_warn=True)
-            return False
-        return True
-
-    def _is_ios27_device(self, udid):
-        """Kiểm tra thiết bị có đang chạy iOS 27+ dựa trên thông tin thẻ hiện tại hay không."""
-        card = getattr(self, "rows", {}).get(udid)
-        info = getattr(card, "info", {}) or {}
-        return parse_ios_ver(str(info.get("ios", "") or ""))[0] >= 27
-
-    def _auto_reboot_ios27_enabled(self):
-        var = getattr(self, "var_auto_reboot_ios27", None)
-        if var is None:
-            return False
-        try:
-            return bool(var.get())
-        except Exception:
-            return False
-
-    def _run_post_restore_ios27_reboot_batch(self, targets):
-        """Đợi TẤT CẢ iPhone iOS 27+ trong đợt Restore kết nối lại, ổn định + sẵn sàng installd rồi mới khởi động lại đồng loạt."""
-        pending = []
-        for u in targets:
-            if u not in pending:
-                pending.append(u)
-        if not pending:
-            return
-        total_targets = len(pending)
-        ready_to_reboot = []
-        rebooted = []
-        first_ready_at = None
-        reconnected_at = {}
-        app_check_started_at = {}
-        logged_settling = set()
-        last_connected = set()
-        self.log(
-            "SYSTEM",
-            f"⚡ Tự Reboot iOS 27 sau Restore: đang chờ đủ {total_targets} máy iOS 27+ sáng đèn để khởi động lại cùng lúc...",
-        )
-
-        def _read_saved_reconn(u, lock_obj):
-            reconn_map = getattr(self, "_reboot_reconnected_at", None)
-            if not isinstance(reconn_map, dict):
-                return None
-            if lock_obj is not None:
-                with lock_obj:
-                    return reconn_map.get(u)
-            return reconn_map.get(u)
-
-        def _clear_saved_reconn(u, lock_obj):
-            reconn_map = getattr(self, "_reboot_reconnected_at", None)
-            if not isinstance(reconn_map, dict):
-                return
-            if lock_obj is not None:
-                with lock_obj:
-                    reconn_map.pop(u, None)
-            else:
-                reconn_map.pop(u, None)
-
-        for _ in range(POST_RESTORE_IOS27_REBOOT_MAX_CHECKS):
-            if not App._auto_reboot_ios27_enabled(self):
-                self.log("SYSTEM", "Tùy chọn Tự Reboot iOS 27 đã tắt; dừng chờ tự reboot.", is_warn=True)
-                return
-            last_connected = set(get_connected_udids(timeout=8))
-            lock = getattr(self, "lock", None)
-            if lock is not None:
-                with lock:
-                    busy_batch = bool(getattr(self, "active_restores", None) or getattr(self, "active_backups", None))
-            else:
-                busy_batch = bool(getattr(self, "active_restores", None) or getattr(self, "active_backups", None))
-            now_mono = time.monotonic()
-
-            newly_ready = []
-            for udid in list(pending):
-                if udid not in last_connected:
-                    reconnected_at.pop(udid, None)
-                    app_check_started_at.pop(udid, None)
-                    _clear_saved_reconn(udid, lock)
-                    continue
-                if lock is not None:
-                    with lock:
-                        tracker = getattr(self, "reboot_tracker", None)
-                        waiting_first_reboot = (
-                            (tracker is not None and tracker.is_waiting(udid))
-                            or udid in getattr(self, "_reboot_hidden_cards", ())
-                        )
-                        busy_reason = None if waiting_first_reboot else App._device_busy_reason_unlocked(self, udid)
-                else:
-                    tracker = getattr(self, "reboot_tracker", None)
-                    waiting_first_reboot = (
-                        (tracker is not None and tracker.is_waiting(udid))
-                        or udid in getattr(self, "_reboot_hidden_cards", ())
-                    )
-                    busy_reason = None if waiting_first_reboot else App._device_busy_reason_unlocked(self, udid)
-                if waiting_first_reboot:
-                    reconnected_at.pop(udid, None)
-                    app_check_started_at.pop(udid, None)
-                    _clear_saved_reconn(udid, lock)
-                    continue
-                if busy_reason is not None:
-                    pending.remove(udid)
-                    reconnected_at.pop(udid, None)
-                    app_check_started_at.pop(udid, None)
-                    self.log(
-                        udid,
-                        f"Bỏ qua Tự Reboot iOS 27: thiết bị đang bận ({busy_reason}).",
-                        is_warn=True,
-                    )
-                    continue
-
-                if udid not in reconnected_at:
-                    saved_ts = _read_saved_reconn(udid, lock)
-                    if isinstance(saved_ts, (int, float)) and saved_ts <= now_mono:
-                        reconnected_at[udid] = float(saved_ts)
-                    else:
-                        reconnected_at[udid] = now_mono
-                first_seen = reconnected_at[udid]
-                settled = max(0.0, now_mono - first_seen)
-                min_settle = max(0.0, float(POST_RESTORE_IOS27_MIN_SETTLE_SECONDS))
-                rows_map = getattr(self, "rows", {}) or {}
-                card = rows_map.get(udid)
-                if settled < min_settle:
-                    if card is not None and hasattr(card, "push_step"):
-                        card.push_step(f"Chờ ổn định iOS 27 ({int(settled)}/{int(min_settle)}s)...")
-                    if udid not in logged_settling:
-                        logged_settling.add(udid)
-                        self.log(
-                            udid,
-                            f"⏳ Đã sáng đèn — chờ ổn định tối thiểu {min_settle:.0f}s + kiểm tra installd trước khi reboot...",
-                        )
-                    continue
-
-                check_start = app_check_started_at.setdefault(udid, now_mono)
-                check_elapsed = max(0.0, now_mono - check_start)
-                min_retry = max(0.0, float(POST_RESTORE_IOS27_APP_CHECK_MIN_RETRY_SECONDS))
-                app_ready, ready_detail = check_ios27_post_restore_ready(udid)
-                max_app_wait = max(min_settle, float(POST_RESTORE_IOS27_APP_READY_MAX_WAIT_SECONDS))
-                if not app_ready:
-                    if settled < max_app_wait or check_elapsed < min_retry:
-                        if card is not None and hasattr(card, "push_step"):
-                            card.push_step(f"Chờ installd nhận TikTok ({int(settled)}/{int(max_app_wait)}s)...")
-                        continue
-                    self.log(
-                        udid,
-                        f"⚠️ iOS 27 đã ổn định {settled:.0f}s nhưng {ready_detail}; vẫn đưa vào nhóm reboot để tránh treo đợt.",
-                        is_warn=True,
-                    )
-                else:
-                    self.log(udid, f"✓ iOS 27 sẵn sàng reboot (ổn định {settled:.1f}s, {ready_detail}).")
-
-                pending.remove(udid)
-                reconnected_at.pop(udid, None)
-                app_check_started_at.pop(udid, None)
-                ready_to_reboot.append(udid)
-                newly_ready.append(udid)
-                if first_ready_at is None:
-                    first_ready_at = now_mono
-
-            if not pending and not busy_batch:
-                break
-            if (
-                pending
-                and ready_to_reboot
-                and not busy_batch
-                and first_ready_at is not None
-                and (now_mono - first_ready_at) >= POST_RESTORE_IOS27_STRAGGLER_GRACE_SECONDS
-            ):
-                break
-            if newly_ready and pending:
-                rows_map = getattr(self, "rows", {}) or {}
-                wait_msg = f"Chờ đủ iOS 27 ({len(ready_to_reboot)}/{total_targets}) để reboot..."
-                for u in ready_to_reboot:
-                    card = rows_map.get(u)
-                    if card is not None and hasattr(card, "push_step"):
-                        card.push_step(wait_msg)
-                self.log(
-                    "SYSTEM",
-                    f"⏳ Tự Reboot iOS 27: đã sáng đèn {len(ready_to_reboot)}/{total_targets} máy — chờ {len(pending)} máy còn lại để khởi động lại cùng lúc...",
-                )
-            time.sleep(POST_RESTORE_IOS27_REBOOT_POLL_INTERVAL)
-
-        if pending:
-            self.log(
-                "SYSTEM",
-                f"⚠️ Tự Reboot iOS 27: không thấy lại {len(pending)} máy trên USB ({', '.join(pending)}); vẫn khởi động lại đồng loạt các máy đã sẵn sàng.",
-                is_warn=True,
-            )
-        if not ready_to_reboot:
-            return
-        if not App._auto_reboot_ios27_enabled(self):
-            self.log("SYSTEM", "Tùy chọn Tự Reboot iOS 27 đã tắt; hủy gửi lệnh khởi động lại.", is_warn=True)
-            return
-        if not which_tool("idevicediagnostics"):
-            self.log("SYSTEM", "Thiếu idevicediagnostics.exe; không thể Tự Reboot iOS 27.", is_err=True)
-            return
-
-        lock = getattr(self, "lock", None)
-        final_targets = []
-        for udid in ready_to_reboot:
-            if udid not in last_connected:
-                self.log(udid, "Bỏ qua Tự Reboot iOS 27: thiết bị đã rút khỏi USB trước khi cả nhóm sẵn sàng.", is_warn=True)
-                continue
-            if lock is not None:
-                with lock:
-                    busy_batch = bool(getattr(self, "active_restores", None) or getattr(self, "active_backups", None))
-                    busy_reason = App._device_busy_reason_unlocked(self, udid)
-            else:
-                busy_batch = bool(getattr(self, "active_restores", None) or getattr(self, "active_backups", None))
-                busy_reason = App._device_busy_reason_unlocked(self, udid)
-            if busy_batch or busy_reason is not None:
-                self.log(
-                    udid,
-                    f"Bỏ qua Tự Reboot iOS 27: thiết bị đang bận ({busy_reason or 'Restore/Backup đang chạy'}).",
-                    is_warn=True,
-                )
-                continue
-            final_targets.append(udid)
-
-        if not final_targets:
-            return
-
-        for udid in final_targets:
-            _clear_saved_reconn(udid, lock)
-
-        self.log(
-            "SYSTEM",
-            f"⚡ Tự Reboot iOS 27 sau Restore: đủ {len(final_targets)}/{total_targets} máy sẵn sàng — khởi động lại đồng loạt!",
-        )
-        launcher = getattr(self, "_launch_power_worker", None)
-        for udid in final_targets:
-            launched = (
-                launcher(udid, "restart", "reboot", self._reboot_worker)
-                if launcher is not None
-                else App._launch_power_worker(self, udid, "restart", "reboot", self._reboot_worker)
-            )
-            if launched:
-                rebooted.append(udid)
-        App._update_reboot_ios27_button(self, 0)
 
     def batch_reboot_all(self):
         """Khởi động lại toàn bộ dàn máy đang cắm."""
@@ -4713,20 +4347,6 @@ class App(tk.Tk):
         )
         self.chk_auto_webclip.pack(side="left", padx=(10, 0))
 
-        self.chk_auto_block_update = tk.Checkbutton(
-            box_opt,
-            text=f"{Icons.SHIELD}  Chặn Update iOS + Activate sau Restore",
-            font=("Segoe UI", 8, "bold"),
-            fg=COLOR_CYAN_ACCENT,
-            bg=COLOR_KHO_BG,
-            selectcolor=COLOR_KHO_INNER,
-            activebackground=COLOR_KHO_BG,
-            activeforeground=COLOR_CYAN_ACCENT,
-            variable=self.var_auto_block_update_after_restore,
-            command=self._save_settings_from_ui
-        )
-        self.chk_auto_block_update.pack(side="left", padx=(10, 0))
-
         # BỘ ĐẾM RESTORE THÀNH CÔNG
         self.box_restore_pill = tk.Frame(box_opt, bg=COLOR_EMERALD_BG, highlightbackground=COLOR_EMERALD_MAIN, highlightthickness=1)
         self.box_restore_pill.pack(side="right", padx=2)
@@ -4734,8 +4354,14 @@ class App(tk.Tk):
         self.lbl_restore_done = tk.Label(self.box_restore_pill, text="Đã Restore: 0", font=("Segoe UI", 8, "bold"), fg=COLOR_EMERALD_ACCENT, bg=COLOR_EMERALD_BG)
         self.lbl_restore_done.pack(padx=6, pady=1)
 
+        row3_restore = tk.Frame(f, bg=COLOR_KHO_BG, height=38)
+        row3_restore.grid(row=3, column=0, columnspan=2, sticky="ew", padx=2, pady=(2, 2))
+        row3_restore.pack_propagate(False)
+        row3_restore.grid_propagate(False)
+        self.row3_restore = row3_restore
+
         self.btn_start_restore = GradientButton(
-            f,
+            row3_restore,
             text=f"{Icons.LIGHTNING}  BẮT ĐẦU RESTORE PRO",
             height=38,
             radius=6,
@@ -4745,7 +4371,35 @@ class App(tk.Tk):
             font=("Segoe UI", 10, "bold"),
             command=self.start_restore_all
         )
-        self.btn_start_restore.grid(row=3, column=0, columnspan=2, sticky="ew", padx=2, pady=(2, 2))
+
+        self.btn_restore_group1 = GradientButton(
+            row3_restore,
+            text=f"{Icons.LIGHTNING}  RESTORE NHÓM 1 TRÁI (0)",
+            height=38,
+            radius=6,
+            stops=[(0.0, "#7C3AED"), (0.5, "#6D28D9"), (1.0, "#9333EA")],
+            hover_stops=[(0.0, "#8B5CF6"), (0.5, "#7C3AED"), (1.0, "#A855F7")],
+            border_color="#C084FC",
+            font=("Segoe UI", 10, "bold"),
+            fg="#F5F3FF",
+            command=lambda: self.start_restore_all(group="1"),
+        )
+
+        self.btn_restore_group2 = GradientButton(
+            row3_restore,
+            text=f"{Icons.LIGHTNING}  RESTORE NHÓM 2 PHẢI (0)",
+            height=38,
+            radius=6,
+            stops=[(0.0, "#D97706"), (0.5, "#B45309"), (1.0, "#9A3412")],
+            hover_stops=[(0.0, "#F59E0B"), (0.5, "#D97706"), (1.0, "#C2410C")],
+            border_color="#FBBF24",
+            font=("Segoe UI", 10, "bold"),
+            fg="#FFFBEB",
+            command=lambda: self.start_restore_all(group="2"),
+        )
+        self.btn_start_restore.place(relx=0.0, rely=0.0, relwidth=0.40, relheight=1.0, x=0, width=-4)
+        self.btn_restore_group1.place(relx=0.40, rely=0.0, relwidth=0.30, relheight=1.0, x=2, width=-4)
+        self.btn_restore_group2.place(relx=0.70, rely=0.0, relwidth=0.30, relheight=1.0, x=4, width=-4)
 
         # Quét số lượng backup ban đầu
         self.after(500, self._on_store_switch)
@@ -4904,11 +4558,16 @@ class App(tk.Tk):
             if "setLangAfterActive" in data: self.var_set_lang_after_active.set(bool(data["setLangAfterActive"]))
             if "autoActivateAfterRestore" in data: self.var_auto_activate_after_restore.set(bool(data["autoActivateAfterRestore"]))
             if "autoWebclipAfterRestore" in data: self.var_auto_webclip_after_restore.set(bool(data["autoWebclipAfterRestore"]))
-            if "autoBlockUpdateAfterRestore" in data and hasattr(self, "var_auto_block_update_after_restore"):
-                self.var_auto_block_update_after_restore.set(bool(data["autoBlockUpdateAfterRestore"]))
-            if "autoRebootIos27" in data and hasattr(self, "var_auto_reboot_ios27"):
-                self.var_auto_reboot_ios27.set(bool(data["autoRebootIos27"]))
             if "active" in data and data["active"] in ("A", "B"): self.var_active_store.set(data["active"])
+            if isinstance(data.get("deviceGroups"), dict):
+                self.device_groups = {
+                    str(k): ("2" if str(v) == "2" else "1")
+                    for k, v in data["deviceGroups"].items()
+                }
+                for u, card in getattr(self, "rows", {}).items():
+                    if hasattr(card, "set_group"):
+                        card.set_group(App._get_device_group(self, u))
+                App._update_restore_group_buttons(self)
             if "showBackupIpaTabs" in data:
                 new_show_extra = bool(data["showBackupIpaTabs"])
                 if new_show_extra != self.var_show_extra_tabs.get():
@@ -4983,12 +4642,11 @@ class App(tk.Tk):
             data["setLangAfterActive"] = self.var_set_lang_after_active.get()
             data["autoActivateAfterRestore"] = self.var_auto_activate_after_restore.get()
             data["autoWebclipAfterRestore"] = self.var_auto_webclip_after_restore.get()
-            if hasattr(self, "var_auto_block_update_after_restore"):
-                data["autoBlockUpdateAfterRestore"] = self.var_auto_block_update_after_restore.get()
-            if hasattr(self, "var_auto_reboot_ios27"):
-                data["autoRebootIos27"] = self.var_auto_reboot_ios27.get()
+            data.pop("autoBlockUpdateAfterRestore", None)
+            data.pop("autoRebootIos27", None)
             data["active"] = self.var_active_store.get()
             data["showBackupIpaTabs"] = self.var_show_extra_tabs.get()
+            data.pop("showGroups", None)
             data["customWebclipLink"] = self.var_custom_webclip_link.get().strip()
             data["customWebclipLink2"] = self.var_custom_webclip_link2.get().strip()
             data["dailyRestoreDate"] = self.daily_restore_date
@@ -4996,6 +4654,7 @@ class App(tk.Tk):
             data["hourlyRestoreDate"] = self.hourly_restore_stats.date
             data["hourlyRestoreCounts"] = self.hourly_restore_stats.snapshot()
             data["restoreDoneCount"] = self.restore_done_count
+            data["deviceGroups"] = dict(getattr(self, "device_groups", {}))
             data.pop("performanceStatsHidden", None)
 
             _write_json_atomic(SETTINGS_FP, data)
@@ -5396,19 +5055,55 @@ class App(tk.Tk):
             card.grid_forget()
             card.grid(row=r, column=c, padx=4, pady=3, sticky="ew")
 
-    def _available_udids(self):
+    def _get_device_group(self, udid):
+        groups = getattr(self, "device_groups", None) or {}
+        return "2" if str(groups.get(udid, "1")) == "2" else "1"
+
+    def _toggle_device_group(self, udid):
+        if not hasattr(self, "device_groups") or not isinstance(self.device_groups, dict):
+            self.device_groups = {}
+        new_group = "2" if self._get_device_group(udid) == "1" else "1"
+        self.device_groups[udid] = new_group
+        card = getattr(self, "rows", {}).get(udid)
+        if card is not None and hasattr(card, "set_group"):
+            card.set_group(new_group)
+        self._update_restore_group_buttons()
+        self._save_settings_from_ui()
+        self.log(udid, f"Đã chuyển máy sang Nhóm {new_group}.")
+
+    def _update_restore_group_buttons(self):
+        hidden = getattr(self, "_reboot_hidden_cards", ())
+        n1 = 0
+        n2 = 0
+        for udid in getattr(self, "rows", {}):
+            if udid in hidden:
+                continue
+            if App._get_device_group(self, udid) == "2":
+                n2 += 1
+            else:
+                n1 += 1
+        if hasattr(self, "btn_restore_group1") and self.btn_restore_group1.winfo_exists():
+            self.btn_restore_group1.config(text=f"{Icons.LIGHTNING}  RESTORE NHÓM 1 TRÁI ({n1})")
+        if hasattr(self, "btn_restore_group2") and self.btn_restore_group2.winfo_exists():
+            self.btn_restore_group2.config(text=f"{Icons.LIGHTNING}  RESTORE NHÓM 2 PHẢI ({n2})")
+
+    def _available_udids(self, group=None):
         """Máy thật sự sẵn sàng cho thao tác hàng loạt: đang có trên USB và không
         trong khoá reboot. Thẻ của máy vừa Restore/reboot (kể cả đã rút ra, đang
         ẩn) vẫn nằm trong self.rows nên phải lọc, tránh phân bổ/chạy lệnh vào máy ma
-        hoặc Restore đè lên máy vừa nạp xong."""
+        hoặc Restore đè lên máy vừa nạp xong. Khi truyền group='1'|'2', chỉ lấy máy
+        thuộc đúng nhóm đó (hỗ trợ chạy tách từng cục Hub USB)."""
         hidden = getattr(self, "_reboot_hidden_cards", ())
+        target_group = ("2" if str(group) == "2" else "1") if group is not None else None
         ready = []
         skipped = 0
         for udid in list(self.rows.keys()):
             if udid in hidden or self.reboot_tracker.is_waiting(udid):
                 skipped += 1
-            else:
-                ready.append(udid)
+                continue
+            if target_group is not None and App._get_device_group(self, udid) != target_group:
+                continue
+            ready.append(udid)
         if skipped:
             self.log("SYSTEM", f"Bỏ qua {skipped} máy đang khởi động lại / chưa cắm lại.", is_warn=True)
         return ready
@@ -5427,11 +5122,9 @@ class App(tk.Tk):
             untrusted_cnt = 0
             now_ts = time.time()
             hidden = self.__dict__.setdefault("_reboot_hidden_cards", set())
-            reconnected_map = self.__dict__.setdefault("_reboot_reconnected_at", {})
 
             for udid in list(self.rows.keys()):
                 if udid not in current_udids:
-                    reconnected_map.pop(udid, None)
                     if self.reboot_tracker.is_waiting(udid, now=now_ts):
                         # Ghi nhận máy đã thật sự rút khỏi USB để phân biệt
                         # "chưa kịp reboot" với "đã reboot xong và cắm lại".
@@ -5468,9 +5161,11 @@ class App(tk.Tk):
                 if udid not in self.rows:
                     info = info_results.get(udid) or self._build_info(udid, is_trusted=False)
                     card = DeviceCard(self.grid_container, udid, info, app_ref=self)
+                    if hasattr(card, "set_group"):
+                        card.set_group(App._get_device_group(self, udid))
                     self.rows[udid] = card
                     need_relayout = True
-                    self.log(udid, f"Kết nối: {info['name']} • iOS {info['ios']}")
+                    self.log(udid, f"Kết nối: {info['name']} • iOS {info['ios']} [Nhóm {App._get_device_group(self, udid)}]")
                 else:
                     card = self.rows[udid]
                     if is_locked_reboot:
@@ -5480,13 +5175,10 @@ class App(tk.Tk):
                         # (chưa kịp reboot), khóa mất tác dụng và thẻ bị xoá oan.
                         if trust_results.get(udid, False) and self.reboot_tracker.saw_absence(udid):
                             self.reboot_tracker.clear(udid)
-                            reconnected_map[udid] = time.monotonic()
                             self.log(udid, f"Đã kết nối lại sau khởi động lại: {card.info.get('name', 'iPhone')} • iOS {card.info.get('ios', '?')}")
                             operations = getattr(self, "operations", None)
                             if operations is None or udid not in operations.snapshot():
                                 card.push_step("Hoàn tất • Đã kết nối lại")
-                        else:
-                            reconnected_map.pop(udid, None)
                     else:
                         new_info = info_results.get(udid)
                         trust_changed = card.info.get("trusted") != is_trusted
@@ -5505,18 +5197,15 @@ class App(tk.Tk):
             if need_relayout:
                 self._relayout_cards()
 
-            idle_ios27_cnt = 0
             idle_heavy_cnt = 0
             for u, card in self.rows.items():
                 is_idle = App._device_busy_reason_unlocked(self, u, now=now_ts) is None
                 if is_idle:
                     card_info = getattr(card, "info", {}) or {}
-                    if parse_ios_ver(str(card_info.get("ios", "") or ""))[0] >= 27:
-                        idle_ios27_cnt += 1
                     if _is_heavy_storage(card_info.get("storage")):
                         idle_heavy_cnt += 1
-            App._update_reboot_ios27_button(self, idle_ios27_cnt)
             App._update_clean_heavy_button(self, idle_heavy_cnt)
+            App._update_restore_group_buttons(self)
 
             dev_cnt = len(self.rows)
             # Thẻ của máy đang reboot vẫn được giữ lại, nhưng bộ đếm phải phản ánh
@@ -5585,13 +5274,12 @@ class App(tk.Tk):
 
         auto_activate = bool(self.var_auto_activate_after_restore.get())
         auto_webclip = bool(getattr(self, "var_auto_webclip_after_restore", None) and self.var_auto_webclip_after_restore.get())
-        auto_block_update = bool(getattr(self, "var_auto_block_update_after_restore", None) and self.var_auto_block_update_after_restore.get())
         webclips = self._custom_webclips() if auto_webclip else ()
         if auto_webclip and not webclips:
             messagebox.showwarning("THIẾU LINK WEB APP", "Vui lòng nhập ít nhất một link Web App trước khi Restore.")
             return
-        # Tạo Web App hoặc Chặn Update sau Restore đều cần chờ máy reboot xong rồi mới Activate.
-        auto_activate = auto_activate or auto_webclip or auto_block_update
+        # Tạo Web App sau Restore cần chờ máy reboot xong rồi mới Activate.
+        auto_activate = auto_activate or auto_webclip
         set_language = bool(self.var_set_lang_after_active.get())
         language_preset = self.var_lang_locale.get()
         self.btn_run_conf.config(state="disabled", bg="#94A3B8")
@@ -5613,7 +5301,7 @@ class App(tk.Tk):
                     target=self._restore_worker,
                     args=(
                         target_udid, bk_path, target_root, src_label, auto_activate,
-                        set_language, language_preset, True, restore_batch, webclips, auto_block_update,
+                        set_language, language_preset, True, restore_batch, webclips,
                     ),
                     daemon=True,
                 ).start()
@@ -5813,15 +5501,23 @@ class App(tk.Tk):
                 self.operations.end(udid, "backup")
 
     # ================== WORKER RESTORE PRO ==================
-    def start_restore_all(self):
+    def start_restore_all(self, group=None):
         if not self._require_license():
             return
         if getattr(self, "active_restores", None):
             messagebox.showwarning("RESTORE ĐANG CHẠY", "Chờ đợt Restore hiện tại kết thúc trước khi chạy đợt mới.")
             return
-        available = self._available_udids()
+        group_key = ("2" if str(group) == "2" else "1") if group is not None else None
+        available = self._available_udids() if group_key is None else self._available_udids(group=group_key)
         if not available:
-            messagebox.showwarning("CẢNH BÁO", "Không có thiết bị kết nối sẵn sàng (máy đợt trước có thể đang khởi động lại)!")
+            if group_key is not None:
+                messagebox.showwarning(
+                    "CẢNH BÁO",
+                    f"Không có máy Nhóm {group_key} nào đang sẵn sàng để Restore!\n"
+                    f"Hãy bấm nút 'Nhóm 1 / Nhóm 2' trên từng thẻ thiết bị để gán máy vào Nhóm {group_key}.",
+                )
+            else:
+                messagebox.showwarning("CẢNH BÁO", "Không có thiết bị kết nối sẵn sàng (máy đợt trước có thể đang khởi động lại)!")
             return
         
         # Xác định kho nguồn / kho đích theo lựa chọn radio
@@ -5848,14 +5544,6 @@ class App(tk.Tk):
                 "Vui lòng nhập ít nhất một link Web App trước khi Restore.",
             )
             return
-
-        if getattr(self, "var_auto_block_update_after_restore", None) and self.var_auto_block_update_after_restore.get():
-            if not self._get_noota_profile_path():
-                messagebox.showerror(
-                    "THIẾU FILE CHẶN UPDATE",
-                    f"Đã bật 'Chặn Update iOS + Activate sau Restore' nhưng không tìm thấy file {NOOTA_PROFILE_FILENAME} trong thư mục ứng dụng.",
-                )
-                return
 
         all_bks = list_valid_backups(source_root)
         if not all_bks:
@@ -5970,12 +5658,13 @@ class App(tk.Tk):
             messagebox.showerror("LỖI", f"Không ghép được bản backup nào tương thích cho các thiết bị đã Trust!")
             return
 
-        self.log("SYSTEM", f"Restore chuyển kho: {src_label} ➜ {'B' if src_label == 'A' else 'A'} | {len(all_bks)} bản backup | {len(self.pending_restore_map)} máy ghép nối")
+        group_note = f" | Nhóm {group_key}" if group_key is not None else ""
+        self.log("SYSTEM", f"Restore chuyển kho: {src_label} ➜ {'B' if src_label == 'A' else 'A'}{group_note} | {len(all_bks)} bản backup | {len(self.pending_restore_map)} máy ghép nối")
         self._show_confirm_frame(confirm_items)
 
     def _restore_worker(self, target_udid, backup_folder_full, target_after_restore, source_store="A",
                         auto_activate=False, set_language=False, language_preset=None,
-                        operation_reserved=False, restore_batch=None, webclips=(), auto_block_update=False):
+                        operation_reserved=False, restore_batch=None, webclips=()):
         with self.lock:
             self.active_restores.add(target_udid)
             active_count = len(self.active_restores)
@@ -6015,14 +5704,6 @@ class App(tk.Tk):
 
             if hasattr(self, "_last_progress_log") and isinstance(self._last_progress_log, dict):
                 self._last_progress_log[target_udid] = None
-            reconn_map = getattr(self, "_reboot_reconnected_at", None)
-            if isinstance(reconn_map, dict):
-                lock_obj = getattr(self, "lock", None)
-                if lock_obj is not None:
-                    with lock_obj:
-                        reconn_map.pop(target_udid, None)
-                else:
-                    reconn_map.pop(target_udid, None)
             last_pct = -1
             restore_started = time.monotonic()
             last_restore_output = restore_started
@@ -6088,14 +5769,6 @@ class App(tk.Tk):
                         pending = restore_batch.pending_udids()
                         self.log(target_udid, f"Chờ {len(pending)} máy kết thúc Restore trước khi reboot: {', '.join(pending)}", is_warn=True)
                 self.reboot_tracker.mark(target_udid, timeout=135.0)
-                reconn_map_mark = getattr(self, "_reboot_reconnected_at", None)
-                if isinstance(reconn_map_mark, dict):
-                    lock_obj = getattr(self, "lock", None)
-                    if lock_obj is not None:
-                        with lock_obj:
-                            reconn_map_mark.pop(target_udid, None)
-                    else:
-                        reconn_map_mark.pop(target_udid, None)
                 if restore_batch is not None:
                     try:
                         self.log(target_udid, "Cả đợt đã kết thúc truyền dữ liệu. Gửi lệnh reboot.")
@@ -6137,25 +5810,14 @@ class App(tk.Tk):
                         if transitioned:
                             self._queue_auto_activate(
                                 target_udid, set_language, language_preset, transitioned,
-                                webclips, auto_block_update,
+                                webclips,
                             )
-                            steps_desc = []
                             if webclips:
-                                steps_desc.append(f"gửi {len(webclips)} Web App")
-                            if auto_block_update:
-                                steps_desc.append("gửi Chặn Update iOS")
-                            if steps_desc:
-                                self.log(target_udid, f"⚡ Đã đưa vào hàng chờ: {' + '.join(steps_desc)} rồi Activate sau khi máy reboot xong.")
+                                self.log(target_udid, f"⚡ Đã đưa vào hàng chờ: gửi {len(webclips)} Web App rồi Activate sau khi máy reboot xong.")
                             else:
                                 self.log(target_udid, "⚡ Đã đưa vào hàng chờ Auto Activate của cả đợt Restore.")
                         else:
                             self.log(target_udid, "Không thể đặt Auto Activate: trạng thái Restore đã thay đổi.", is_err=True)
-                    elif not auto_activate and reboot_ok and App._auto_reboot_ios27_enabled(self) and App._is_ios27_device(self, target_udid):
-                        with self.lock:
-                            pending_rest_27 = self.__dict__.setdefault("_pending_restore_reboot_ios27", [])
-                            if target_udid not in pending_rest_27:
-                                pending_rest_27.append(target_udid)
-                        self.log(target_udid, "⚡ Đã đưa vào hàng chờ Tự Reboot iOS 27 sau khi khởi động xong đợt Restore.")
                     # (Thông báo rút máy sẽ hiện sau khi TẤT CẢ máy trong đợt hoàn tất — xem finally bên dưới)
 
                 except Exception as e:
@@ -6201,17 +5863,6 @@ class App(tk.Tk):
                 self._start_auto_activate_batch_if_ready()
             # === THÔNG BÁO RÚT MÁY KHI TẤT CẢ ĐỢT XONG (chỉ khi Auto Activate TẮT) ===
             if _all_done and not auto_activate:
-                with self.lock:
-                    pending_rest_27 = getattr(self, "_pending_restore_reboot_ios27", None)
-                    ios27_reboot_targets = list(pending_rest_27) if pending_rest_27 else []
-                    if pending_rest_27 is not None:
-                        pending_rest_27.clear()
-                if ios27_reboot_targets and App._auto_reboot_ios27_enabled(self):
-                    threading.Thread(
-                        target=self._run_post_restore_ios27_reboot_batch,
-                        args=(ios27_reboot_targets,),
-                        daemon=True,
-                    ).start()
                 done_count = batch_done_count
                 batch_has_errors = restore_batch is not None and (
                     done_count != restore_batch.total or restore_batch.reboot_failure_count() > 0
@@ -6279,13 +5930,13 @@ class App(tk.Tk):
             pass
 
     def _queue_auto_activate(self, udid, set_language, language_preset, operation_reserved,
-                             webclips=(), auto_block_update=False):
+                             webclips=()):
         """Giữ máy đã restore trong hàng chờ cho Auto Activate theo cả đợt."""
         with self.lock:
             if any(job[0] == udid for job in self.auto_activate_queue):
                 return False
             self.auto_activate_queue.append(
-                (udid, set_language, language_preset, operation_reserved, webclips, auto_block_update)
+                (udid, set_language, language_preset, operation_reserved, webclips)
             )
             return True
 
@@ -6359,7 +6010,7 @@ class App(tk.Tk):
             self._start_auto_activate_batch_if_ready()
 
     def _auto_activate_launch(self, udid, set_language, language_preset, operation_reserved,
-                              webclips=(), auto_block_update=False):
+                              webclips=()):
         """Chờ lockdownd và xác thực lại pairing trước khi chạy pipeline Batch Activate.
 
         Sau Restore + reboot, pairing record cũ có thể bị ghi đè và lockdownd chưa
@@ -6385,9 +6036,9 @@ class App(tk.Tk):
         current_op = "auto_activate"
         pre_activated = False
 
-        # Khi có gửi profile (Web App / Chặn Update), chạy Giai đoạn 1 (ideviceactivation)
+        # Khi có gửi profile Web App, chạy Giai đoạn 1 (ideviceactivation)
         # trước để gối đầu ~6-8s với thời gian iOS khởi tạo dịch vụ MCInstall/profiled.
-        if webclips or auto_block_update:
+        if webclips:
             stage1_runner = getattr(self, "_run_activate_stage1", None)
             idevact = which_tool("ideviceactivation") if stage1_runner is not None else None
             if stage1_runner is not None and idevact:
@@ -6420,28 +6071,6 @@ class App(tk.Tk):
                 self.log(udid, f"✓ Đã gửi {len(webclips)} Web App trước khi Activate.")
             else:
                 self.log(udid, "⚠️ Gửi Web App sau Restore thất bại; vẫn tiếp tục các bước sau. Có thể gửi lại thủ công.", is_err=True)
-
-        if auto_block_update:
-            if operation_reserved and not self.operations.transition(
-                udid, current_op, "block_update"
-            ):
-                self.log(
-                    udid,
-                    "Không thể gửi Chặn Update sau Restore: trạng thái thiết bị đã thay đổi.",
-                    is_err=True,
-                )
-                return False
-            current_op = "block_update"
-
-            self._update_card_step(udid, "Gửi Chặn Update iOS...")
-            get_noota = getattr(self, "_get_noota_profile_path", lambda: App._get_noota_profile_path(self))
-            noota_path = get_noota()
-            if not noota_path:
-                self.log(udid, f"⚠️ Không tìm thấy {NOOTA_PROFILE_FILENAME}; bỏ qua Chặn Update và tiếp tục Activate.", is_err=True)
-            elif self._block_update_single(udid, noota_path, _fixed_ios_exe()):
-                self.log(udid, "✓ Đã gửi profile Chặn Update iOS trước khi Activate.")
-            else:
-                self.log(udid, "⚠️ Gửi profile Chặn Update sau Restore thất bại; vẫn tiếp tục Activate. Có thể gửi lại thủ công sau.", is_err=True)
 
         if operation_reserved and not self.operations.transition(
             udid, current_op, "activate"
