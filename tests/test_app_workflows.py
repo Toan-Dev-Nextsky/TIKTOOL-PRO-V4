@@ -2849,6 +2849,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 ("var_lang_locale", BB_RB.tk.StringVar(value="ja_JP|ja")),
                 ("var_set_lang_after_active", BB_RB.tk.BooleanVar(value=True)),
                 ("var_show_extra_tabs", BB_RB.tk.BooleanVar(value=True)),
+                ("var_show_groups", BB_RB.tk.BooleanVar(value=True)),
                 ("var_custom_webclip_link", BB_RB.tk.StringVar(value="")),
                 ("var_custom_webclip_link2", BB_RB.tk.StringVar(value="")),
                 ("var_active_store", BB_RB.tk.StringVar(value="A")),
@@ -2865,6 +2866,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
                 "_switch_to_restore",
                 "_switch_to_backup",
                 "_toggle_extra_tabs",
+                "_toggle_groups_visibility",
                 "_save_settings_from_ui",
                 "_bind_context_menu",
                 "_on_store_switch",
@@ -2898,6 +2900,7 @@ class BugFixAuditRegressionTests(unittest.TestCase):
             frame._switch_to_restore = types.MethodType(BB_RB.App._switch_to_restore, frame)
             frame._switch_to_backup = types.MethodType(BB_RB.App._switch_to_backup, frame)
             frame._apply_extra_tabs_visibility = types.MethodType(BB_RB.App._apply_extra_tabs_visibility, frame)
+            frame._apply_groups_visibility = types.MethodType(BB_RB.App._apply_groups_visibility, frame)
             frame._setup_restore_panel = types.MethodType(BB_RB.App._setup_restore_panel, frame)
             frame._setup_backup_panel = types.MethodType(BB_RB.App._setup_backup_panel, frame)
 

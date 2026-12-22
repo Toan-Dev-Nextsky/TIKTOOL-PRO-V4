@@ -82,6 +82,81 @@ class RestoreGroupTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_start_backup_all_filters_by_group_and_warns_when_group_empty(self):
+        import tempfile
+        import threading
+
+        app = self._make_app()
+        app._require_license = lambda: True
+        app.lock = threading.Lock()
+        app.var_tik = types.SimpleNamespace(get=lambda: False)
+        app.var_lite = types.SimpleNamespace(get=lambda: True)
+        app.var_pro = types.SimpleNamespace(get=lambda: False)
+        app.operations = types.SimpleNamespace(end=Mock())
+        started = []
+        app._begin_operation = lambda u, kind: True
+        app._reserve_backup_names = lambda root, udids: {u: f"1_{u}" for u in udids}
+        app._backup_worker = lambda udid, *_a, **_kw: started.append(udid) or True
+
+        class _ImmediateThread:
+            def __init__(self, target, args=(), daemon=True):
+                self._target = target
+                self._args = args
+
+            def start(self):
+                self._target(*self._args)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app.lbl_path_gen = types.SimpleNamespace(cget=lambda _k: tmpdir)
+            with patch.object(BB_RB.threading, "Thread", _ImmediateThread):
+                BB_RB.App.start_backup_all(app, group="2")
+            self.assertEqual(["u2", "u3"], started)
+            self.assertTrue(any("[Nhóm 2]" in msg for _, msg in app.logs))
+
+        app.device_groups = {"u1": "1"}
+        app.rows = {"u1": types.SimpleNamespace(set_group=Mock())}
+        with patch.object(BB_RB.messagebox, "showwarning") as warn:
+            BB_RB.App.start_backup_all(app, group="2")
+        warn.assert_called_once()
+        self.assertIn("Nhóm 2", warn.call_args[0][1])
+
+    def test_backup_group_buttons_update_counts_and_toggle_visibility(self):
+        import tkinter as tk
+
+        root = tk.Tk()
+        root.geometry("1200x800")
+        try:
+            frame = tk.Frame(root)
+            frame.pack(fill="both", expand=True)
+            frame.frame_backup_panel = frame
+            frame.var_show_groups = tk.BooleanVar(value=True)
+            frame.device_groups = {"u1": "1", "u2": "2", "u3": "2"}
+            frame.rows = {"u1": object(), "u2": object(), "u3": object()}
+            frame._reboot_hidden_cards = set()
+            frame._browse = lambda *_a: None
+            frame._save_settings_from_ui = lambda *_a: None
+            frame.start_backup_all = lambda *_a, **_kw: None
+            frame._apply_groups_visibility = types.MethodType(BB_RB.App._apply_groups_visibility, frame)
+
+            BB_RB.App._setup_backup_panel(frame)
+            BB_RB.App._update_restore_group_buttons(frame)
+            root.update()
+
+            self.assertIn("SAO LƯU NHÓM 1 TRÁI (1)", frame.btn_backup_group1.text)
+            self.assertIn("SAO LƯU NHÓM 2 PHẢI (2)", frame.btn_backup_group2.text)
+            self.assertEqual("place", frame.btn_backup_group1.winfo_manager())
+            self.assertEqual("place", frame.btn_backup_group2.winfo_manager())
+            self.assertEqual("", frame.btn_start_backup.winfo_manager())
+
+            frame.var_show_groups.set(False)
+            frame._apply_groups_visibility()
+            root.update()
+            self.assertEqual("place", frame.btn_start_backup.winfo_manager())
+            self.assertEqual("", frame.btn_backup_group1.winfo_manager())
+            self.assertEqual("", frame.btn_backup_group2.winfo_manager())
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

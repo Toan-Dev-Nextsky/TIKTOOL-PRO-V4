@@ -4607,8 +4607,14 @@ class App(tk.Tk):
         tk.Checkbutton(box_chk, text="Gỡ TikTok Lite", font=("Segoe UI", 8, "bold"), fg=COLOR_TEXT_MAIN, bg=COLOR_KHO_BG, selectcolor=COLOR_KHO_INNER, activebackground=COLOR_KHO_BG, activeforeground=COLOR_TEXT_WHITE, variable=self.var_lite, command=self._save_settings_from_ui).pack(side="left", padx=4)
         tk.Checkbutton(box_chk, text="Gỡ TikTok Pro", font=("Segoe UI", 8, "bold"), fg=COLOR_TEXT_MAIN, bg=COLOR_KHO_BG, selectcolor=COLOR_KHO_INNER, activebackground=COLOR_KHO_BG, activeforeground=COLOR_TEXT_WHITE, variable=self.var_pro, command=self._save_settings_from_ui).pack(side="left", padx=4)
 
+        row_backup_btn = tk.Frame(f, bg=COLOR_KHO_BG, height=38)
+        row_backup_btn.pack(fill="x", padx=2, pady=(1, 2))
+        row_backup_btn.pack_propagate(False)
+        row_backup_btn.grid_propagate(False)
+        self.row_backup_btn = row_backup_btn
+
         self.btn_start_backup = GradientButton(
-            f,
+            row_backup_btn,
             text=f"{Icons.SAVE}  BẮT ĐẦU SAO LƯU (BACKUP ALL)",
             height=38,
             radius=6,
@@ -4618,7 +4624,33 @@ class App(tk.Tk):
             font=("Segoe UI", 10, "bold"),
             command=self.start_backup_all
         )
-        self.btn_start_backup.pack(fill="x", padx=2, pady=(1, 2))
+
+        self.btn_backup_group1 = GradientButton(
+            row_backup_btn,
+            text=f"{Icons.SAVE}  SAO LƯU NHÓM 1 TRÁI (0)",
+            height=38,
+            radius=6,
+            stops=[(0.0, "#7C3AED"), (0.5, "#6D28D9"), (1.0, "#9333EA")],
+            hover_stops=[(0.0, "#8B5CF6"), (0.5, "#7C3AED"), (1.0, "#A855F7")],
+            border_color="#C084FC",
+            font=("Segoe UI", 10, "bold"),
+            fg="#F5F3FF",
+            command=lambda: self.start_backup_all(group="1"),
+        )
+
+        self.btn_backup_group2 = GradientButton(
+            row_backup_btn,
+            text=f"{Icons.SAVE}  SAO LƯU NHÓM 2 PHẢI (0)",
+            height=38,
+            radius=6,
+            stops=[(0.0, "#D97706"), (0.5, "#B45309"), (1.0, "#9A3412")],
+            hover_stops=[(0.0, "#F59E0B"), (0.5, "#D97706"), (1.0, "#C2410C")],
+            border_color="#FBBF24",
+            font=("Segoe UI", 10, "bold"),
+            fg="#FFFBEB",
+            command=lambda: self.start_backup_all(group="2"),
+        )
+        self._apply_groups_visibility()
 
     # ---------------- TAB SWITCH ----------------
     def _switch_to_restore(self):
@@ -4679,6 +4711,7 @@ class App(tk.Tk):
                     fg=COLOR_CYAN_ACCENT,
                 )
         row3 = getattr(self, "row3_restore", None)
+        row_bk = getattr(self, "row_backup_btn", None)
         if visible:
             if hasattr(self, "btn_start_restore") and self.btn_start_restore.winfo_exists():
                 self.btn_start_restore.place_forget()
@@ -4686,6 +4719,12 @@ class App(tk.Tk):
                 self.btn_restore_group1.place(relx=0.0, rely=0.0, relwidth=0.50, relheight=1.0, x=0, width=-3)
             if hasattr(self, "btn_restore_group2") and self.btn_restore_group2.winfo_exists():
                 self.btn_restore_group2.place(relx=0.50, rely=0.0, relwidth=0.50, relheight=1.0, x=3, width=-3)
+            if hasattr(self, "btn_start_backup") and self.btn_start_backup.winfo_exists():
+                self.btn_start_backup.place_forget()
+            if hasattr(self, "btn_backup_group1") and self.btn_backup_group1.winfo_exists():
+                self.btn_backup_group1.place(relx=0.0, rely=0.0, relwidth=0.50, relheight=1.0, x=0, width=-3)
+            if hasattr(self, "btn_backup_group2") and self.btn_backup_group2.winfo_exists():
+                self.btn_backup_group2.place(relx=0.50, rely=0.0, relwidth=0.50, relheight=1.0, x=3, width=-3)
         else:
             if hasattr(self, "btn_restore_group1") and self.btn_restore_group1.winfo_exists():
                 self.btn_restore_group1.place_forget()
@@ -4693,8 +4732,16 @@ class App(tk.Tk):
                 self.btn_restore_group2.place_forget()
             if hasattr(self, "btn_start_restore") and self.btn_start_restore.winfo_exists():
                 self.btn_start_restore.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0, x=0, width=0)
+            if hasattr(self, "btn_backup_group1") and self.btn_backup_group1.winfo_exists():
+                self.btn_backup_group1.place_forget()
+            if hasattr(self, "btn_backup_group2") and self.btn_backup_group2.winfo_exists():
+                self.btn_backup_group2.place_forget()
+            if hasattr(self, "btn_start_backup") and self.btn_start_backup.winfo_exists():
+                self.btn_start_backup.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0, x=0, width=0)
         if row3 is not None and row3.winfo_exists():
             row3.update_idletasks()
+        if row_bk is not None and row_bk.winfo_exists():
+            row_bk.update_idletasks()
         for card in getattr(self, "rows", {}).values():
             if hasattr(card, "set_group_visible"):
                 card.set_group_visible(visible)
@@ -4761,11 +4808,12 @@ class App(tk.Tk):
                 if new_show_extra != self.var_show_extra_tabs.get():
                     self.var_show_extra_tabs.set(new_show_extra)
                     self._apply_extra_tabs_visibility()
-            if "showGroups" in data:
+            if "showGroups" in data and hasattr(self, "var_show_groups"):
                 new_show_groups = bool(data["showGroups"])
                 if new_show_groups != self.var_show_groups.get():
                     self.var_show_groups.set(new_show_groups)
-                    self._apply_groups_visibility()
+                    if hasattr(self, "_apply_groups_visibility"):
+                        self._apply_groups_visibility()
             # Only load once so periodic sync does not overwrite edits in either field.
             if not getattr(self, "_webclip_link_loaded", False):
                 self.var_custom_webclip_link.set(data.get("customWebclipLink") or "")
@@ -4841,7 +4889,8 @@ class App(tk.Tk):
             data.pop("autoRebootIos27", None)
             data["active"] = self.var_active_store.get()
             data["showBackupIpaTabs"] = self.var_show_extra_tabs.get()
-            data["showGroups"] = self.var_show_groups.get()
+            if hasattr(self, "var_show_groups"):
+                data["showGroups"] = self.var_show_groups.get()
             data["customWebclipLink"] = self.var_custom_webclip_link.get().strip()
             data["customWebclipLink2"] = self.var_custom_webclip_link2.get().strip()
             data["dailyRestoreDate"] = self.daily_restore_date
@@ -5302,6 +5351,10 @@ class App(tk.Tk):
             self.btn_restore_group1.config(text=f"{Icons.LIGHTNING}  RESTORE NHÓM 1 TRÁI ({n1})")
         if hasattr(self, "btn_restore_group2") and self.btn_restore_group2.winfo_exists():
             self.btn_restore_group2.config(text=f"{Icons.LIGHTNING}  RESTORE NHÓM 2 PHẢI ({n2})")
+        if hasattr(self, "btn_backup_group1") and self.btn_backup_group1.winfo_exists():
+            self.btn_backup_group1.config(text=f"{Icons.SAVE}  SAO LƯU NHÓM 1 TRÁI ({n1})")
+        if hasattr(self, "btn_backup_group2") and self.btn_backup_group2.winfo_exists():
+            self.btn_backup_group2.config(text=f"{Icons.SAVE}  SAO LƯU NHÓM 2 PHẢI ({n2})")
 
     def _available_udids(self, group=None):
         """Máy thật sự sẵn sàng cho thao tác hàng loạt: đang có trên USB và không
@@ -5531,12 +5584,20 @@ class App(tk.Tk):
         self.after(150, self._hide_confirm_frame)
 
     # ================== WORKER BACKUP (CƠ CHẾ ĐẶT TÊN 1_iPhone, 2_iPhone...) ==================
-    def start_backup_all(self):
+    def start_backup_all(self, group=None):
         if not self._require_license():
             return
-        udids = self._available_udids()
+        group_key = ("2" if str(group) == "2" else "1") if group is not None else None
+        udids = self._available_udids() if group_key is None else self._available_udids(group=group_key)
         if not udids:
-            messagebox.showwarning("CẢNH BÁO", "Không có thiết bị kết nối!")
+            if group_key is not None:
+                messagebox.showwarning(
+                    "CẢNH BÁO",
+                    f"Không có máy Nhóm {group_key} nào đang sẵn sàng để Sao lưu!\n"
+                    f"Hãy bấm nút 'Nhóm 1 / Nhóm 2' trên từng thẻ thiết bị để gán máy vào Nhóm {group_key}.",
+                )
+            else:
+                messagebox.showwarning("CẢNH BÁO", "Không có thiết bị kết nối!")
             return
         target_root = self.lbl_path_gen.cget("text").strip()
         os.makedirs(target_root, exist_ok=True)
@@ -5546,6 +5607,7 @@ class App(tk.Tk):
         remove_tiktok = bool(self.var_tik.get())
         remove_tiktok_lite = bool(self.var_lite.get())
         remove_tiktok_pro = bool(self.var_pro.get())
+        group_tag = f" [Nhóm {group_key}]" if group_key is not None else ""
 
         jobs = [udid for udid in udids if self._begin_operation(udid, "backup")]
         total = remaining = len(jobs)
@@ -5560,10 +5622,10 @@ class App(tk.Tk):
                     return
 
             if successful == total:
-                message = f"🔔 ĐÃ BACKUP XONG {successful}/{total} MÁY – CÓ THỂ TIẾP TỤC CÔNG VIỆC."
+                message = f"🔔 ĐÃ BACKUP XONG{group_tag} {successful}/{total} MÁY – CÓ THỂ TIẾP TỤC CÔNG VIỆC."
             else:
                 message = (
-                    f"🔔 ĐỢT BACKUP KẾT THÚC – ĐÃ SAO LƯU {successful}/{total} MÁY. "
+                    f"🔔 ĐỢT BACKUP{group_tag} KẾT THÚC – ĐÃ SAO LƯU {successful}/{total} MÁY. "
                     f"Kiểm tra {total - successful} máy chưa sao lưu được."
                 )
             self.log("SYSTEM", message, is_warn=True)
