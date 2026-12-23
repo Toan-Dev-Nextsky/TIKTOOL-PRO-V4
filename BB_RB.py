@@ -1142,8 +1142,8 @@ class DeviceCard(tk.Frame):
         if hasattr(self, "btn_group") and self.btn_group.winfo_exists():
             if g == "2":
                 self.btn_group.config(
-                    text="Nhóm 2", fg="#FBBF24", bg="#451A03",
-                    activebackground="#B45309", activeforeground="#FFFFFF",
+                    text="Nhóm 2", fg="#99F6E4", bg="#115E59",
+                    activebackground="#0F766E", activeforeground="#FFFFFF",
                 )
             else:
                 self.btn_group.config(
@@ -4537,11 +4537,11 @@ class App(tk.Tk):
             text=f"{Icons.LIGHTNING}  RESTORE NHÓM 2 PHẢI (0)",
             height=38,
             radius=6,
-            stops=[(0.0, "#D97706"), (0.5, "#B45309"), (1.0, "#9A3412")],
-            hover_stops=[(0.0, "#F59E0B"), (0.5, "#D97706"), (1.0, "#C2410C")],
-            border_color="#FBBF24",
+            stops=[(0.0, "#0F766E"), (0.5, "#0D9488"), (1.0, "#0891B2")],
+            hover_stops=[(0.0, "#14B8A6"), (0.5, "#0D9488"), (1.0, "#06B6D4")],
+            border_color="#2DD4BF",
             font=("Segoe UI", 10, "bold"),
-            fg="#FFFBEB",
+            fg="#F0FDFA",
             command=lambda: self.start_restore_all(group="2"),
         )
         self._apply_groups_visibility()
@@ -4643,11 +4643,11 @@ class App(tk.Tk):
             text=f"{Icons.SAVE}  SAO LƯU NHÓM 2 PHẢI (0)",
             height=38,
             radius=6,
-            stops=[(0.0, "#D97706"), (0.5, "#B45309"), (1.0, "#9A3412")],
-            hover_stops=[(0.0, "#F59E0B"), (0.5, "#D97706"), (1.0, "#C2410C")],
-            border_color="#FBBF24",
+            stops=[(0.0, "#0F766E"), (0.5, "#0D9488"), (1.0, "#0891B2")],
+            hover_stops=[(0.0, "#14B8A6"), (0.5, "#0D9488"), (1.0, "#06B6D4")],
+            border_color="#2DD4BF",
             font=("Segoe UI", 10, "bold"),
-            fg="#FFFBEB",
+            fg="#F0FDFA",
             command=lambda: self.start_backup_all(group="2"),
         )
         self._apply_groups_visibility()
