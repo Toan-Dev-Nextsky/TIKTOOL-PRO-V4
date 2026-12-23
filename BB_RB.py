@@ -1528,6 +1528,12 @@ class AstroBotCompanion(tk.Frame):
     def _animate_loop(self):
         if not self.winfo_exists():
             return
+        try:
+            if hasattr(self, "winfo_toplevel") and self.winfo_toplevel().state() == "iconic":
+                self.after(1000, self._animate_loop)
+                return
+        except Exception:
+            pass
         self.tick += 1
         target = round(math.sin(self.tick / 5) * 4)
         delta = target - self._bob
@@ -1548,7 +1554,8 @@ class AstroBotCompanion(tk.Frame):
             self._rotate_message()
         color = self.STATE_STYLES[self.state][0]
         self.status_dot.itemconfigure(self.dot_id, fill=color if self.tick % 10 < 7 else self._shade(color, 0.55))
-        self.after(80, self._animate_loop)
+        next_ms = 180 if self.state in ("idle_empty", "idle_ready") else 80
+        self.after(next_ms, self._animate_loop)
 
     def _draw_state_effect(self):
         """Hiệu ứng phụ theo trạng thái, vẽ thuần hình học để giữ zero-pip."""
@@ -1646,6 +1653,11 @@ class App(tk.Tk):
         self._poll_lock = threading.Lock()
         self._poll_sync_pending = False
         self._poll_latest = None
+        self._store_counts_cache = {}
+        self._store_scan_lock = threading.Lock()
+        self._store_scan_running = False
+        self._store_scan_pending = None
+        self._store_scan_after_id = None
         self._grid_cols = 4  # Số cột thẻ thiết bị tối thiểu 4 (tự động co giãn theo kích thước cửa sổ)
 
         # Variables
@@ -2124,7 +2136,7 @@ class App(tk.Tk):
             highlightthickness=0,
             bd=0,
         )
-        self.perf_dot.create_oval(0, 0, 5, 5, fill=perf_theme["cyan"], outline="")
+        self._perf_dot_item = self.perf_dot.create_oval(0, 0, 5, 5, fill=perf_theme["cyan"], outline="")
         self.perf_dot.pack(side="left", padx=(0, 3))
 
         tk.Label(
@@ -4133,13 +4145,31 @@ class App(tk.Tk):
 
     # ================== CHỌN KHO NGUỒN & ĐẾM BACKUP ==================
     def _on_store_switch(self):
-        """Cập nhật UI khi đổi kho nguồn A/B và đếm số backup cả 2 kho"""
+        """Cập nhật UI ngay tức thì (0ms) khi đổi kho A/B và quét đếm kho dưới luồng nền (không block UI)."""
         active = self.var_active_store.get()
         path_a = self.lbl_path_a.cget("text").strip()
         path_b = self.lbl_path_b.cget("text").strip()
-        count_a = self._count_backups_in_dir(path_a)
-        count_b = self._count_backups_in_dir(path_b)
 
+        cache = getattr(self, "_store_counts_cache", None)
+        can_async = (
+            isinstance(cache, dict)
+            and hasattr(self, "_post_ui")
+            and hasattr(self, "after")
+        )
+        if can_async:
+            count_a = cache.get(path_a, 0)
+            count_b = cache.get(path_b, 0)
+            App._render_store_switch_ui(self, active, count_a, count_b)
+            App._schedule_store_count_scan(self, path_a, path_b)
+        else:
+            count_a = self._count_backups_in_dir(path_a)
+            count_b = self._count_backups_in_dir(path_b)
+            App._render_store_switch_ui(self, active, count_a, count_b)
+
+        if not getattr(self, "_skip_next_store_switch_save", False):
+            self._save_settings_from_ui()
+
+    def _render_store_switch_ui(self, active, count_a, count_b):
         # Cập nhật cụm thống kê TỔNG KHO, ĐÃ CHUYỂN, CÒN LẠI
         curr_src_count = count_a if active == "A" else count_b
         transferred = self.restore_done_count
@@ -4164,7 +4194,7 @@ class App(tk.Tk):
                 self.box_b.config(highlightbackground=COLOR_BORDER_LIGHT, highlightthickness=1)
                 self.lbl_flow_direction.config(text=f"A {Icons.ARROW_RIGHT} B", fg=COLOR_CYAN_ACCENT)
                 self.btn_start_restore.config(
-                    text=f"{Icons.LIGHTNING}  BẮT ĐẦU RESTORE PRO (A {Icons.ARROW_RIGHT} B • {count_a} iPhone)", 
+                    text=f"{Icons.LIGHTNING}  BẮT ĐẦU RESTORE PRO (A {Icons.ARROW_RIGHT} B • {count_a} iPhone)",
                     stops=[(0.0, "#059669"), (0.5, "#0D9488"), (1.0, "#0369A1")],
                     hover_stops=[(0.0, "#10B981"), (0.5, "#14B8A6"), (1.0, "#0284C7")],
                     border_color=COLOR_EMERALD_ACCENT
@@ -4197,7 +4227,55 @@ class App(tk.Tk):
                     self.box_restore_pill.config(bg="#0C4A6E", highlightbackground=COLOR_BLUE_MAIN)
                     self.lbl_restore_done.config(fg=COLOR_CYAN_ACCENT, bg="#0C4A6E")
 
-        self._save_settings_from_ui()
+    def _schedule_store_count_scan(self, path_a, path_b):
+        """Gộp (debounce 80ms) nhiều yêu cầu quét kho liên tiếp (ví dụ 14 máy xong cùng lúc) thành 1 lượt luồng nền."""
+        prev_id = getattr(self, "_store_scan_after_id", None)
+        if prev_id is not None and hasattr(self, "after_cancel"):
+            try:
+                self.after_cancel(prev_id)
+            except Exception:
+                pass
+        self._store_scan_after_id = self.after(
+            80, lambda: App._launch_store_count_worker(self, path_a, path_b)
+        )
+
+    def _launch_store_count_worker(self, path_a, path_b):
+        self._store_scan_after_id = None
+        scan_lock = getattr(self, "_store_scan_lock", None)
+        if scan_lock is None:
+            scan_lock = threading.Lock()
+            self._store_scan_lock = scan_lock
+        with scan_lock:
+            self._store_scan_pending = (path_a, path_b)
+            if getattr(self, "_store_scan_running", False):
+                return
+            self._store_scan_running = True
+
+        def _worker():
+            while True:
+                with scan_lock:
+                    pair = self._store_scan_pending
+                    self._store_scan_pending = None
+                    if pair is None:
+                        self._store_scan_running = False
+                        return
+                pa, pb = pair
+                ca = self._count_backups_in_dir(pa)
+                cb = self._count_backups_in_dir(pb)
+                self._post_ui(App._apply_scanned_store_counts, self, pa, pb, ca, cb)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_scanned_store_counts(self, path_a, path_b, count_a, count_b):
+        cache = getattr(self, "_store_counts_cache", None)
+        if isinstance(cache, dict):
+            cache[path_a] = count_a
+            cache[path_b] = count_b
+        curr_a = self.lbl_path_a.cget("text").strip() if hasattr(self, "lbl_path_a") else path_a
+        curr_b = self.lbl_path_b.cget("text").strip() if hasattr(self, "lbl_path_b") else path_b
+        if curr_a == path_a and curr_b == path_b:
+            active = self.var_active_store.get() if hasattr(self, "var_active_store") else "A"
+            App._render_store_switch_ui(self, active, count_a, count_b)
 
     def _count_backups_in_dir(self, dir_path):
         """Đếm số thư mục backup hợp lệ trong một thư mục"""
@@ -4220,13 +4298,21 @@ class App(tk.Tk):
         self._save_daily_restore_stats()
 
         self._update_restore_counter()
-        self._on_store_switch()
+        self._skip_next_store_switch_save = True
+        try:
+            self._on_store_switch()
+        finally:
+            self._skip_next_store_switch_save = False
 
     def _reset_restore_counter(self):
         self.restore_done_count = 0
         self._save_daily_restore_stats()
         self._update_restore_counter()
-        self._on_store_switch()
+        self._skip_next_store_switch_save = True
+        try:
+            self._on_store_switch()
+        finally:
+            self._skip_next_store_switch_save = False
 
     def _reset_daily_restore_counter(self):
         now = datetime.now()
@@ -4294,6 +4380,16 @@ class App(tk.Tk):
 
     def _animate_performance_star_glow(self):
         """Keep the halo moving gently while the application is open."""
+        try:
+            state_fn = getattr(self, "state", None)
+            if callable(state_fn) and state_fn() == "iconic":
+                if hasattr(self, "after"):
+                    cb = getattr(self, "_animate_performance_star_glow", None)
+                    if cb:
+                        self.after(1500, cb)
+                return
+        except Exception:
+            pass
         self._performance_glow_tick = getattr(self, "_performance_glow_tick", 0) + 1
         if hasattr(self, "_apply_performance_star_style"):
             self._apply_performance_star_style(
@@ -4303,8 +4399,12 @@ class App(tk.Tk):
             pulse = self._performance_glow_tick % 2
             dot_color = "#38BDF8" if pulse else "#0284C7"
             try:
-                self.perf_dot.delete("all")
-                self.perf_dot.create_oval(0, 0, 5, 5, fill=dot_color, outline="")
+                dot_item = getattr(self, "_perf_dot_item", None)
+                if dot_item is not None and hasattr(self.perf_dot, "itemconfigure"):
+                    self.perf_dot.itemconfigure(dot_item, fill=dot_color)
+                else:
+                    self.perf_dot.delete("all")
+                    self._perf_dot_item = self.perf_dot.create_oval(0, 0, 5, 5, fill=dot_color, outline="")
             except Exception:
                 pass
         if hasattr(self, "after"):
