@@ -2,6 +2,30 @@
 
 Tất cả những thay đổi và nâng cấp quan trọng của dự án được ghi nhận đầy đủ tại đây.
 
+## [Tối ưu `usbmuxd`: `UsbmuxMonitor` (`Listen`), shared `asyncio` loop, fast-path Trust & cảnh báo treo AMDS] - 2026-12-24
+
+- **Mục tiêu**: Nâng lớp giao tiếp USB `usbmuxd` từ polling socket `ListDevices` lặp lại sang event-driven `Listen`, loại bỏ spawn `idevicepair.exe` thừa, tái dùng event loop cho `Pmd3Bridge`, nhớ UDID cần fallback TLS, và cảnh báo rõ khi `Apple Mobile Device Service` ngừng phản hồi.
+- **Thay đổi**:
+  - [ios_transport.py](file:///c:/TIKTOOL%20PRO%20V4/ios_transport.py):
+    - Thêm `TCP_NODELAY` (`_configure_socket`), tách `_send_plist` / `_recv_plist_frame`, và bổ sung `UsbmuxClient.check_service_health()`.
+    - Thêm `UsbmuxMonitor` (thread nền `usbmuxd-listen`): giữ 1 TCP socket duy nhất tới `127.0.0.1:27015` với lệnh `Listen`, tự seed danh sách ban đầu qua `ListDevices`, lọc bỏ thiết bị Wi-Fi (`ConnectionType != "USB"`), xử lý sự kiện `Attached` / `Detached` đánh thức ngay qua `wait_for_change()`, reconnect backoff `0.5s → 3.0s`, trả `None` khi mất kết nối để giữ nguyên cache.
+    - Nâng cấp `Pmd3Bridge` dùng **1 shared background `asyncio` loop** (`pmd3-asyncio-loop`) cho các lệnh metadata/control nhanh và thêm `shutdown_shared_loop()`; giữ `dedicated_loop=True` cho `run_backup` / `run_restore` để I/O ổ cứng nặng không làm khựng các lệnh nhanh của máy khác.
+  - [BB_RB.py](file:///c:/TIKTOOL%20PRO%20V4/BB_RB.py):
+    - `check_device_trust`: kiểm tra `UsbmuxClient.has_pair_record()` trước (<1.1 ms, 0 subprocess), xác thực qua `Pmd3Bridge` (TLS 1.3 trên shared loop), chỉ fallback `idevicepair.exe` khi cần.
+    - `_start_polling` & `_poll_once`: khởi chạy `UsbmuxMonitor`, chờ sự kiện thay đổi thay vì sleep `0.3s` cố định; cảnh báo đỏ sau 3 nhịp lỗi liên tiếp cổng `127.0.0.1:27015` (giới hạn 30s/lần) và log xanh khi khôi phục.
+    - `_backup_worker` & `_restore_worker`: ghi nhớ UDID fallback TLS thành công vào `_pmd3_preferred_udids` để các lần sau đi thẳng `Pmd3Bridge` (tự xóa khi rút cáp).
+    - `_on_app_close`: gọi `usbmux_monitor.stop()` và `Pmd3Bridge.shutdown_shared_loop()` trước khi thoát.
+  - [tests/test_ios_transport.py](file:///c:/TIKTOOL%20PRO%20V4/tests/test_ios_transport.py): bổ sung 4 test mới (`check_device_trust` short-circuit, `UsbmuxMonitor` `Attached`/`Detached` & lọc Wi-Fi, `Pmd3Bridge` shared vs dedicated loop, `_poll_once` dùng monitor & cảnh báo outage) + kiểm tra `_pmd3_preferred_udids`.
+- **Kiểm chứng**:
+  - `python -m py_compile ios_transport.py BB_RB.py tests/test_ios_transport.py` → exit `0`.
+  - Live benchmark (14 iPhone đang cắm, `pymobiledevice3 v11.80.0`):
+    - `UsbmuxClient.check_service_health()`: `1.61 ms` (14 thiết bị).
+    - `UsbmuxMonitor` (`Listen`): ready sau `22.33 ms`, `100x get_usb_udids()` = `0.116 ms`.
+    - `UsbmuxClient.has_pair_record()`: `1.10 ms`.
+    - `Pmd3Bridge` tái dùng đúng cùng 1 shared event loop.
+  - `tests.test_ios_transport`: **`14/14 OK`**.
+  - Full suite: **`203/204 OK`** (1 lỗi có sẵn không liên quan: `test_counter_labels_show_hour_range_count_rating_and_daily_total` `'★★★' != '★'`). `settings.json` không commit.
+
 ## [Restore theo nhóm 2 Hub USB (`Nhóm 1 TRÁI` / `Nhóm 2 PHẢI`)] - 2026-12-21 (`fix/restore-system-flag-ios26`)
 
 - **Mục tiêu**: Hỗ trợ 2 cục Hub USB chạy Restore tách riêng không phải tắt/bật nguồn từng hub.

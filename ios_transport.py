@@ -19,6 +19,8 @@ import plistlib
 import re
 import socket
 import struct
+import threading
+import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 try:
@@ -121,6 +123,15 @@ class UsbmuxClient:
     CLIENT_VERSION = "tiktool-pro-v4"
 
     @staticmethod
+    def _configure_socket(sock: Any, timeout: float) -> None:
+        sock.settimeout(timeout)
+        if hasattr(sock, "setsockopt"):
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+    @staticmethod
     def _recv_exact(sock: socket.socket, length: int) -> bytes:
         if length < 0:
             raise ValueError(f"Invalid usbmuxd frame length: {length}")
@@ -135,13 +146,30 @@ class UsbmuxClient:
         return b"".join(chunks)
 
     @classmethod
-    def _send_recv_plist(
+    def _send_plist(
         cls, sock: socket.socket, payload: Dict[str, Any], tag: int = 1
-    ) -> Dict[str, Any]:
+    ) -> None:
         body = plistlib.dumps(payload, fmt=plistlib.FMT_XML)
         header = struct.pack("<IIII", 16 + len(body), 1, 8, tag)
         sock.sendall(header + body)
-        raw_hdr = cls._recv_exact(sock, 16)
+
+    @classmethod
+    def _recv_plist_frame(
+        cls, sock: socket.socket, allow_idle_timeout: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        if allow_idle_timeout:
+            try:
+                first = sock.recv(16)
+            except socket.timeout:
+                return None
+            if not first:
+                raise ConnectionError("usbmuxd closed socket")
+            if len(first) < 16:
+                raw_hdr = first + cls._recv_exact(sock, 16 - len(first))
+            else:
+                raw_hdr = first
+        else:
+            raw_hdr = cls._recv_exact(sock, 16)
         total_len, _ver, msg_type, _rtag = struct.unpack("<IIII", raw_hdr)
         if total_len < 16 or total_len > 16 * 1024 * 1024:
             raise ValueError(f"Unexpected usbmuxd packet length: {total_len}")
@@ -153,6 +181,35 @@ class UsbmuxClient:
         return {}
 
     @classmethod
+    def _send_recv_plist(
+        cls, sock: socket.socket, payload: Dict[str, Any], tag: int = 1
+    ) -> Dict[str, Any]:
+        cls._send_plist(sock, payload, tag=tag)
+        frame = cls._recv_plist_frame(sock, allow_idle_timeout=False)
+        return frame if isinstance(frame, dict) else {}
+
+    @classmethod
+    def check_service_health(cls, timeout: float = 1.0) -> Tuple[bool, str]:
+        """Quick TCP + ListDevices health check against Apple Mobile Device Service."""
+        try:
+            with socket.create_connection((cls.HOST, cls.PORT), timeout=timeout) as sock:
+                cls._configure_socket(sock, timeout)
+                resp = cls._send_recv_plist(
+                    sock,
+                    {
+                        "MessageType": "ListDevices",
+                        "ClientVersionString": cls.CLIENT_VERSION,
+                        "ProgName": cls.CLIENT_NAME,
+                    },
+                )
+                dev_list = resp.get("DeviceList")
+                if not isinstance(dev_list, list):
+                    return False, "usbmuxd phản hồi không hợp lệ (thiếu DeviceList)"
+                return True, f"usbmuxd OK ({len(dev_list)} thiết bị)"
+        except Exception as exc:
+            return False, str(exc)
+
+    @classmethod
     def list_usb_devices(cls, timeout: float = 1.5) -> Optional[List[Dict[str, Any]]]:
         """Return list of connected USB devices ``[{udid, device_id}]``.
 
@@ -162,7 +219,7 @@ class UsbmuxClient:
         """
         try:
             with socket.create_connection((cls.HOST, cls.PORT), timeout=timeout) as sock:
-                sock.settimeout(timeout)
+                cls._configure_socket(sock, timeout)
                 resp = cls._send_recv_plist(
                     sock,
                     {
@@ -204,7 +261,7 @@ class UsbmuxClient:
         """Return True/False if usbmuxd answered, or ``None`` on socket error."""
         try:
             with socket.create_connection((cls.HOST, cls.PORT), timeout=timeout) as sock:
-                sock.settimeout(timeout)
+                cls._configure_socket(sock, timeout)
                 resp = cls._send_recv_plist(
                     sock,
                     {
@@ -242,7 +299,7 @@ class UsbmuxClient:
         lockdown_port_be = socket.htons(62078)
         try:
             with socket.create_connection((cls.HOST, cls.PORT), timeout=timeout) as sock:
-                sock.settimeout(timeout)
+                cls._configure_socket(sock, timeout)
                 resp = cls._send_recv_plist(
                     sock,
                     {
@@ -274,22 +331,284 @@ class UsbmuxClient:
         return info
 
 
+class UsbmuxMonitor:
+    """Event-driven persistent ``usbmuxd`` ``Listen`` monitor.
+
+    Maintains a single TCP connection to ``127.0.0.1:27015`` so USB ``Attached`` /
+    ``Detached`` events wake callers immediately with zero per-poll socket churn.
+    Automatically reconnects with capped backoff if Apple Mobile Device Service
+    restarts; while unhealthy, ``get_usb_udids()`` returns ``None`` so callers
+    seamlessly fall back without wiping device caches.
+    """
+
+    def __init__(
+        self,
+        host: str = UsbmuxClient.HOST,
+        port: int = UsbmuxClient.PORT,
+        read_timeout: float = 0.5,
+        connect_timeout: float = 1.5,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.read_timeout = read_timeout
+        self.connect_timeout = connect_timeout
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._change_event = threading.Event()
+        self._ready_event = threading.Event()
+        self._devices: Dict[int, str] = {}
+        self._connected = False
+        self._consecutive_failures = 0
+        self._last_error = ""
+        self._last_event_mono = 0.0
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop, name="usbmuxd-listen", daemon=True
+            )
+            self._thread.start()
+
+    def stop(self, timeout: float = 1.5) -> None:
+        self._stop_event.set()
+        self._change_event.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+
+    def is_running(self) -> bool:
+        t = self._thread
+        return bool(t is not None and t.is_alive() and not self._stop_event.is_set())
+
+    def wait_ready(self, timeout: float = 1.0) -> bool:
+        return self._ready_event.wait(timeout=timeout)
+
+    def wait_for_change(self, timeout: float = 0.5) -> bool:
+        triggered = self._change_event.wait(timeout=timeout)
+        if triggered:
+            self._change_event.clear()
+        return triggered
+
+    def get_usb_udids(self) -> Optional[List[str]]:
+        """Return deduplicated list of currently attached USB UDIDs, or ``None``
+        when the Listen stream is not yet ready or disconnected."""
+        with self._lock:
+            if not self._connected:
+                return None
+            seen = set()
+            out: List[str] = []
+            for udid in self._devices.values():
+                if udid not in seen:
+                    seen.add(udid)
+                    out.append(udid)
+            return out
+
+    def get_device_id(self, udid: str) -> Optional[int]:
+        with self._lock:
+            if not self._connected:
+                return None
+            for dev_id, dev_udid in self._devices.items():
+                if dev_udid == udid:
+                    return dev_id
+            return None
+
+    def health_status(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "connected": self._connected,
+                "consecutive_failures": self._consecutive_failures,
+                "last_error": self._last_error,
+                "device_count": len(set(self._devices.values())),
+            }
+
+    def _apply_event(self, msg: Dict[str, Any]) -> bool:
+        mtype = msg.get("MessageType")
+        if mtype == "Attached":
+            props = msg.get("Properties") or {}
+            if props.get("ConnectionType", "USB") != "USB":
+                return False
+            udid = str(props.get("SerialNumber", "")).strip()
+            dev_id = msg.get("DeviceID")
+            if not udid or not UDID_RE.fullmatch(udid) or dev_id is None:
+                return False
+            dev_id_int = int(dev_id)
+            with self._lock:
+                prev = self._devices.get(dev_id_int)
+                self._devices[dev_id_int] = udid
+                self._last_event_mono = time.monotonic()
+                return prev != udid
+        if mtype == "Detached":
+            dev_id = msg.get("DeviceID")
+            if dev_id is None:
+                return False
+            dev_id_int = int(dev_id)
+            with self._lock:
+                removed = self._devices.pop(dev_id_int, None)
+                self._last_event_mono = time.monotonic()
+                return removed is not None
+        return False
+
+    def _run_loop(self) -> None:
+        backoff = 0.5
+        while not self._stop_event.is_set():
+            try:
+                with socket.create_connection(
+                    (self.host, self.port), timeout=self.connect_timeout
+                ) as sock:
+                    UsbmuxClient._configure_socket(sock, self.connect_timeout)
+                    UsbmuxClient._send_plist(
+                        sock,
+                        {
+                            "MessageType": "Listen",
+                            "ClientVersionString": UsbmuxClient.CLIENT_VERSION,
+                            "ProgName": UsbmuxClient.CLIENT_NAME,
+                        },
+                        tag=1,
+                    )
+                    ack = UsbmuxClient._recv_plist_frame(sock, allow_idle_timeout=False)
+                    if not isinstance(ack, dict) or ack.get("Number", 0) != 0:
+                        raise ConnectionError(f"usbmuxd Listen rejected: {ack}")
+
+                    # Seed current USB devices via ListDevices so initial snapshot is
+                    # immediately accurate without waiting for Attached burst timing.
+                    initial = UsbmuxClient.list_usb_devices(timeout=self.connect_timeout)
+                    seeded: Dict[int, str] = {}
+                    if initial is not None:
+                        for entry in initial:
+                            seeded[int(entry["device_id"])] = entry["udid"]
+
+                    with self._lock:
+                        self._devices = seeded
+                        self._connected = True
+                        self._consecutive_failures = 0
+                        self._last_error = ""
+                        self._last_event_mono = time.monotonic()
+                    self._ready_event.set()
+                    self._change_event.set()
+                    backoff = 0.5
+
+                    UsbmuxClient._configure_socket(sock, self.read_timeout)
+                    while not self._stop_event.is_set():
+                        frame = UsbmuxClient._recv_plist_frame(
+                            sock, allow_idle_timeout=True
+                        )
+                        if frame is None:
+                            continue
+                        if frame and self._apply_event(frame):
+                            self._change_event.set()
+            except Exception as exc:
+                with self._lock:
+                    self._connected = False
+                    self._consecutive_failures += 1
+                    self._last_error = str(exc)
+                if self._stop_event.wait(backoff):
+                    break
+                backoff = min(backoff * 2.0, 3.0)
+
+
 class Pmd3Bridge:
-    """Thread-safe synchronous wrapper over ``pymobiledevice3`` async APIs."""
+    """Thread-safe synchronous wrapper over ``pymobiledevice3`` async APIs.
+
+    Fast metadata/control operations run on a single shared background asyncio
+    event loop (avoiding per-call loop creation/teardown overhead across 14+
+    worker threads). Long-running disk-heavy transfers (backup/restore) run on
+    dedicated per-call loops so blocking filesystem I/O never stalls fast calls.
+    """
+
+    _loop_lock = threading.Lock()
+    _shared_loop: Optional[asyncio.AbstractEventLoop] = None
+    _shared_thread: Optional[threading.Thread] = None
 
     @classmethod
     def is_available(cls) -> bool:
         return HAS_PMD3
 
-    @staticmethod
-    def _run_coro(coro: Any, timeout: Optional[float] = None) -> Any:
-        loop = asyncio.new_event_loop()
+    @classmethod
+    def _ensure_shared_loop(cls) -> asyncio.AbstractEventLoop:
+        loop = cls._shared_loop
+        thread = cls._shared_thread
+        if loop is not None and not loop.is_closed() and thread is not None and thread.is_alive():
+            return loop
+        with cls._loop_lock:
+            loop = cls._shared_loop
+            thread = cls._shared_thread
+            if loop is not None and not loop.is_closed() and thread is not None and thread.is_alive():
+                return loop
+            ready = threading.Event()
+            holder: List[asyncio.AbstractEventLoop] = []
+
+            def _loop_runner() -> None:
+                new_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(new_loop)
+                holder.append(new_loop)
+                ready.set()
+                try:
+                    new_loop.run_forever()
+                finally:
+                    try:
+                        pending = asyncio.all_tasks(new_loop)
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            new_loop.run_until_complete(
+                                asyncio.gather(*pending, return_exceptions=True)
+                            )
+                    except Exception:
+                        pass
+                    new_loop.close()
+
+            new_thread = threading.Thread(
+                target=_loop_runner, name="pmd3-asyncio-loop", daemon=True
+            )
+            new_thread.start()
+            ready.wait(timeout=2.0)
+            if not holder:
+                raise RuntimeError("Failed to start shared asyncio loop for Pmd3Bridge")
+            cls._shared_loop = holder[0]
+            cls._shared_thread = new_thread
+            return cls._shared_loop
+
+    @classmethod
+    def shutdown_shared_loop(cls, timeout: float = 1.5) -> None:
+        with cls._loop_lock:
+            loop = cls._shared_loop
+            thread = cls._shared_thread
+            cls._shared_loop = None
+            cls._shared_thread = None
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    @classmethod
+    def _run_coro(
+        cls, coro: Any, timeout: Optional[float] = None, dedicated_loop: bool = False
+    ) -> Any:
+        if dedicated_loop:
+            loop = asyncio.new_event_loop()
+            try:
+                if timeout is not None:
+                    return loop.run_until_complete(asyncio.wait_for(coro, timeout=timeout))
+                return loop.run_until_complete(coro)
+            finally:
+                loop.close()
+
+        loop = cls._ensure_shared_loop()
+        target = asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro
+        fut = asyncio.run_coroutine_threadsafe(target, loop)
         try:
-            if timeout is not None:
-                return loop.run_until_complete(asyncio.wait_for(coro, timeout=timeout))
-            return loop.run_until_complete(coro)
-        finally:
-            loop.close()
+            wait_s = (float(timeout) + 2.0) if timeout is not None else None
+            return fut.result(timeout=wait_s)
+        except Exception:
+            fut.cancel()
+            raise
 
     @classmethod
     def check_or_pair_trust(
@@ -530,7 +849,7 @@ class Pmd3Bridge:
             return 0, lines
 
         try:
-            return cls._run_coro(_op())
+            return cls._run_coro(_op(), dedicated_loop=True)
         except Exception as exc:
             _emit(f"pmd3 backup error: {exc}", is_err=True)
             return 1, lines
@@ -591,7 +910,7 @@ class Pmd3Bridge:
             return 0, lines
 
         try:
-            return cls._run_coro(_op())
+            return cls._run_coro(_op(), dedicated_loop=True)
         except Exception as exc:
             _emit(f"pmd3 restore error: {exc}", is_err=True)
             return 1, lines

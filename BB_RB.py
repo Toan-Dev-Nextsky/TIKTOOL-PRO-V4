@@ -42,6 +42,7 @@ from ios_transport import (
     PMD3_VERSION,
     Pmd3Bridge,
     UsbmuxClient,
+    UsbmuxMonitor,
     is_tls_or_lockdown_error,
 )
 
@@ -537,9 +538,25 @@ def _make_webclip_mobileconfig(webclips):
 
 # ================== HELPER FUNCTIONS ==================
 def check_device_trust(udid):
-    """Kiểm tra Trust siêu tốc với timeout tối đa 0.5s (có fallback pymobiledevice3)."""
+    """Kiểm tra Trust siêu tốc:
+    1) TRUSTED_CACHE.
+    2) UsbmuxClient.has_pair_record (<1ms, 0 subprocess) để lọc nhanh máy chưa từng pair.
+    3) Pmd3Bridge (shared asyncio loop + TLS 1.3, 0 subprocess), fallback idevicepair.exe.
+    """
     if udid in TRUSTED_CACHE:
         return True
+
+    pair_rec = UsbmuxClient.has_pair_record(udid, timeout=0.5)
+    if pair_rec is False:
+        return False
+
+    if Pmd3Bridge.is_available():
+        ok, msg = Pmd3Bridge.check_or_pair_trust(udid, attempt_pair=False, timeout=2.0)
+        if ok:
+            TRUSTED_CACHE.add(udid)
+            return True
+        if "chưa bấm Tin cậy" in (msg or ""):
+            return False
 
     exe = which_tool("idevicepair")
     if exe:
@@ -548,16 +565,8 @@ def check_device_trust(udid):
             if rc == 0:
                 TRUSTED_CACHE.add(udid)
                 return True
-            if not is_tls_or_lockdown_error(out):
-                return False
         except Exception:
             pass
-
-    if Pmd3Bridge.is_available():
-        ok, _ = Pmd3Bridge.check_or_pair_trust(udid, attempt_pair=False, timeout=2.0)
-        if ok:
-            TRUSTED_CACHE.add(udid)
-            return True
     return False
 
 def run_stream(cmd_list, on_line=None, timeout=7200, cancel_check=None):
@@ -5288,19 +5297,47 @@ class App(tk.Tk):
 
     # ================== POLLING SIÊU TỐC TỰ ĐỘNG LÀM SẠCH CACHE KHÔNG DELAY ==================
     def _poll_once(self, executor, info_cache, ios_retry_ts):
-        udids = poll_connected_udids()
+        monitor = getattr(self, "usbmux_monitor", None)
+        udids = monitor.get_usb_udids() if monitor is not None else None
         if udids is None:
-            # idevice_id bị timeout/lỗi tạm thời khi USB tải nặng: giữ nguyên cache, bỏ qua nhịp này.
+            udids = poll_connected_udids()
+
+        now_mono = time.monotonic()
+        if udids is None:
+            # usbmuxd / idevice_id bị timeout/lỗi tạm thời khi USB tải nặng: giữ nguyên cache, bỏ qua nhịp này.
+            streak = int(getattr(self, "_usbmux_fail_streak", 0)) + 1
+            self._usbmux_fail_streak = streak
+            if streak >= 3:
+                last_alert = float(getattr(self, "_usbmux_last_alert_ts", 0.0))
+                if now_mono - last_alert >= 30.0:
+                    self._usbmux_last_alert_ts = now_mono
+                    if hasattr(self, "log"):
+                        self.log(
+                            "SYSTEM",
+                            "⚠ Apple Mobile Device Service (usbmuxd 127.0.0.1:27015) không phản hồi — kiểm tra hoặc khởi động lại 'Apple Mobile Device Service' trong Windows Services.",
+                            is_err=True,
+                        )
             return False
 
+        if int(getattr(self, "_usbmux_fail_streak", 0)) >= 3 and hasattr(self, "log"):
+            self.log(
+                "SYSTEM",
+                "✅ Kết nối Apple Mobile Device Service (usbmuxd 127.0.0.1:27015) đã khôi phục.",
+            )
+        self._usbmux_fail_streak = 0
+
         current_set = set(udids)
-        now_mono = time.monotonic()
         busy_ops = self.operations.snapshot() if hasattr(self, "operations") else {}
         reboot_tracker = getattr(self, "reboot_tracker", None)
+        pmd3_pref = getattr(self, "_pmd3_preferred_udids", None)
 
         for cached_u in list(TRUSTED_CACHE):
             if cached_u not in current_set and busy_ops.get(cached_u) not in ("restore", "backup"):
                 TRUSTED_CACHE.discard(cached_u)
+        if isinstance(pmd3_pref, set):
+            for cached_u in list(pmd3_pref):
+                if cached_u not in current_set and busy_ops.get(cached_u) not in ("restore", "backup"):
+                    pmd3_pref.discard(cached_u)
         for cached_u in list(info_cache.keys()):
             is_rebooting = reboot_tracker.is_waiting(cached_u) if reboot_tracker else False
             if cached_u not in current_set and cached_u not in busy_ops and not is_rebooting:
@@ -5358,6 +5395,11 @@ class App(tk.Tk):
         return True
 
     def _start_polling(self):
+        monitor = UsbmuxMonitor()
+        self.usbmux_monitor = monitor
+        monitor.start()
+        monitor.wait_ready(timeout=0.25)
+
         def _poll():
             info_cache = {}
             ios_retry_ts = {}
@@ -5369,7 +5411,8 @@ class App(tk.Tk):
                         break
 
                     has_active_ops = bool(hasattr(self, "operations") and self.operations.snapshot())
-                    time.sleep(1.0 if has_active_ops else 0.3)
+                    wait_s = 1.0 if has_active_ops else 0.5
+                    monitor.wait_for_change(timeout=wait_s)
 
         threading.Thread(target=_poll, daemon=True).start()
 
@@ -5827,16 +5870,25 @@ class App(tk.Tk):
                     row.push_step(f"Sao lưu {pct}%")
 
             backup_job = create_backup_job(target_root, udid)
-            rc, bk_lines = run_stream(
-                ["idevicebackup2", "-u", udid, "backup", "--full", backup_job.job_root],
-                on_line=on_line,
-            )
-            if rc != 0 and Pmd3Bridge.is_available() and (
-                which_tool("idevicebackup2") is None
-                or is_tls_or_lockdown_error("\n".join(bk_lines or []))
-            ):
-                self.log(udid, "⚡ [FALLBACK pmd3] Chuyển Backup sang pymobiledevice3 (TLS 1.3)...", is_warn=True)
+            pmd3_pref = getattr(self, "_pmd3_preferred_udids", None)
+            if Pmd3Bridge.is_available() and isinstance(pmd3_pref, set) and udid in pmd3_pref:
+                self.log(udid, "⚡ [pmd3] Backup trực tiếp qua pymobiledevice3 (đã ghi nhận lỗi TLS CLI trước đó)...")
                 rc, bk_lines = Pmd3Bridge.run_backup(udid, backup_job.job_root, on_line=on_line)
+            else:
+                rc, bk_lines = run_stream(
+                    ["idevicebackup2", "-u", udid, "backup", "--full", backup_job.job_root],
+                    on_line=on_line,
+                )
+                if rc != 0 and Pmd3Bridge.is_available() and (
+                    which_tool("idevicebackup2") is None
+                    or is_tls_or_lockdown_error("\n".join(bk_lines or []))
+                ):
+                    self.log(udid, "⚡ [FALLBACK pmd3] Chuyển Backup sang pymobiledevice3 (TLS 1.3)...", is_warn=True)
+                    rc, bk_lines = Pmd3Bridge.run_backup(udid, backup_job.job_root, on_line=on_line)
+                    if rc == 0:
+                        if not isinstance(getattr(self, "_pmd3_preferred_udids", None), set):
+                            self._pmd3_preferred_udids = set()
+                        self._pmd3_preferred_udids.add(udid)
             created_default_dir = backup_job.output_path
 
             if rc == 0 and os.path.isdir(created_default_dir) and not verify_backup_layout(created_default_dir):
@@ -6183,12 +6235,9 @@ class App(tk.Tk):
                     return "Dừng Restore: máy mất kết nối USB liên tục ít nhất 30s; giữ backup nguồn, giải phóng đợt chờ reboot."
                 return ""
 
-            rc, last_lines = run_stream(cmd, on_line=on_line, cancel_check=disconnected_restore)
-            if rc != 0 and not disconnected_restore() and Pmd3Bridge.is_available() and (
-                which_tool("idevicebackup2") is None
-                or is_tls_or_lockdown_error("\n".join(last_lines or []))
-            ):
-                self.log(target_udid, "⚡ [FALLBACK pmd3] Chuyển Restore sang pymobiledevice3 (giữ nguyên --system --settings --remove --skip-apps)...", is_warn=True)
+            pmd3_pref = getattr(self, "_pmd3_preferred_udids", None)
+            if Pmd3Bridge.is_available() and isinstance(pmd3_pref, set) and target_udid in pmd3_pref:
+                self.log(target_udid, "⚡ [pmd3] Restore trực tiếp qua pymobiledevice3 (giữ nguyên --system --settings --remove --skip-apps)...")
                 rc, last_lines = Pmd3Bridge.run_restore(
                     target_udid,
                     os.path.normpath(base_dir),
@@ -6196,6 +6245,24 @@ class App(tk.Tk):
                     no_reboot=(restore_batch is not None),
                     on_line=on_line,
                 )
+            else:
+                rc, last_lines = run_stream(cmd, on_line=on_line, cancel_check=disconnected_restore)
+                if rc != 0 and not disconnected_restore() and Pmd3Bridge.is_available() and (
+                    which_tool("idevicebackup2") is None
+                    or is_tls_or_lockdown_error("\n".join(last_lines or []))
+                ):
+                    self.log(target_udid, "⚡ [FALLBACK pmd3] Chuyển Restore sang pymobiledevice3 (giữ nguyên --system --settings --remove --skip-apps)...", is_warn=True)
+                    rc, last_lines = Pmd3Bridge.run_restore(
+                        target_udid,
+                        os.path.normpath(base_dir),
+                        src_name,
+                        no_reboot=(restore_batch is not None),
+                        on_line=on_line,
+                    )
+                    if rc == 0:
+                        if not isinstance(getattr(self, "_pmd3_preferred_udids", None), set):
+                            self._pmd3_preferred_udids = set()
+                        self._pmd3_preferred_udids.add(target_udid)
             self.log(target_udid, f"Restore kết thúc: exit {rc} | backup {src_name}", is_err=rc != 0)
             if rc == 0:
                 restore_ok = True
@@ -6592,6 +6659,16 @@ class App(tk.Tk):
 
         # Dừng toàn bộ subprocess đã đăng ký trước khi thoát để không để lại tiến trình mồ côi.
         self.process_runner.terminate_all()
+        try:
+            monitor = getattr(self, "usbmux_monitor", None)
+            if monitor is not None:
+                monitor.stop(timeout=0.5)
+        except Exception:
+            pass
+        try:
+            Pmd3Bridge.shutdown_shared_loop(timeout=0.5)
+        except Exception:
+            pass
 
         try:
             self._save_settings_from_ui()

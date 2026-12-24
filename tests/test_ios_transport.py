@@ -256,6 +256,190 @@ class IosTransportTests(unittest.TestCase):
             self.assertEqual("1_iPhone", args[2])
             self.assertFalse(kwargs["no_reboot"])
             self.assertTrue((dest / "1_iPhone").exists())
+            self.assertIn("u1", getattr(app, "_pmd3_preferred_udids", set()))
+
+            # Second restore on the same app + UDID skips doomed CLI run_stream and goes direct to pmd3
+            backup2 = make_backup(source, name="2_iPhone")
+            app.operations.begin("u1", "restore")
+            app.active_restores.add("u1")
+            with patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
+                BB_RB, "clear_stale_restore_applications_plist", return_value=False
+            ), patch.object(BB_RB, "run_stream") as stream_mock, patch.object(
+                BB_RB.Pmd3Bridge, "is_available", return_value=True
+            ), patch.object(
+                BB_RB.Pmd3Bridge, "run_restore", return_value=(0, ["Restore Successful (pmd3)"])
+            ) as pmd_restore2:
+                BB_RB.App._restore_worker(
+                    app, "u1", backup2, str(dest), operation_reserved=True, restore_batch=None
+                )
+
+            stream_mock.assert_not_called()
+            pmd_restore2.assert_called_once()
+            self.assertTrue((dest / "2_iPhone").exists())
+
+    def test_check_device_trust_short_circuits_without_pair_record_and_prefers_pmd3(self):
+        udid = "00008101-TESTTRUST0000001"
+        BB_RB.TRUSTED_CACHE.discard(udid)
+        try:
+            # No pair record -> immediate False, 0 subprocesses, 0 pmd3 calls
+            with patch.object(BB_RB.UsbmuxClient, "has_pair_record", return_value=False), patch.object(
+                BB_RB.Pmd3Bridge, "check_or_pair_trust"
+            ) as pmd_mock, patch.object(BB_RB, "run_capture") as rc_mock:
+                self.assertFalse(BB_RB.check_device_trust(udid))
+            pmd_mock.assert_not_called()
+            rc_mock.assert_not_called()
+
+            # Pair record exists + pmd3 cleanly reports untrusted -> no idevicepair.exe spawn
+            with patch.object(BB_RB.UsbmuxClient, "has_pair_record", return_value=True), patch.object(
+                BB_RB.Pmd3Bridge, "is_available", return_value=True
+            ), patch.object(
+                BB_RB.Pmd3Bridge,
+                "check_or_pair_trust",
+                return_value=(False, "Thiết bị chưa bấm Tin cậy (Trust) trên màn hình"),
+            ), patch.object(BB_RB, "run_capture") as rc_mock2:
+                self.assertFalse(BB_RB.check_device_trust(udid))
+            rc_mock2.assert_not_called()
+
+            # Pair record exists + pmd3 validates -> True & cached, 0 idevicepair.exe spawn
+            with patch.object(BB_RB.UsbmuxClient, "has_pair_record", return_value=True), patch.object(
+                BB_RB.Pmd3Bridge, "is_available", return_value=True
+            ), patch.object(
+                BB_RB.Pmd3Bridge,
+                "check_or_pair_trust",
+                return_value=(True, "SUCCESS: Validated (pmd3)"),
+            ), patch.object(BB_RB, "run_capture") as rc_mock3:
+                self.assertTrue(BB_RB.check_device_trust(udid))
+            rc_mock3.assert_not_called()
+            self.assertIn(udid, BB_RB.TRUSTED_CACHE)
+        finally:
+            BB_RB.TRUSTED_CACHE.discard(udid)
+
+    def test_usbmux_monitor_applies_attached_and_detached_events_and_filters_wifi(self):
+        import socket as _socket
+
+        class _StreamingFakeSocket:
+            def __init__(self, frames):
+                self._frames = list(frames)
+                self._buf = bytearray()
+                self.sent = bytearray()
+
+            def settimeout(self, _t):
+                pass
+
+            def sendall(self, data: bytes):
+                self.sent.extend(data)
+
+            def recv(self, n: int) -> bytes:
+                if not self._buf:
+                    if not self._frames:
+                        raise _socket.timeout("idle")
+                    self._buf.extend(self._frames.pop(0))
+                chunk = bytes(self._buf[:n])
+                del self._buf[:n]
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        ack = _pack_usbmux_plist_frame({"MessageType": "Result", "Number": 0})
+        attached_usb = _pack_usbmux_plist_frame(
+            {
+                "MessageType": "Attached",
+                "DeviceID": 21,
+                "Properties": {
+                    "ConnectionType": "USB",
+                    "SerialNumber": "00008101-000575CE26600021",
+                },
+            }
+        )
+        attached_wifi = _pack_usbmux_plist_frame(
+            {
+                "MessageType": "Attached",
+                "DeviceID": 22,
+                "Properties": {
+                    "ConnectionType": "Network",
+                    "SerialNumber": "00008101-FFFFFFFFFFFFFF22",
+                },
+            }
+        )
+        detached_seed = _pack_usbmux_plist_frame(
+            {"MessageType": "Detached", "DeviceID": 10}
+        )
+        fake_sock = _StreamingFakeSocket([ack, attached_usb, attached_wifi, detached_seed])
+
+        mon = ios_transport.UsbmuxMonitor(read_timeout=0.05, connect_timeout=0.5)
+        with patch.object(
+            ios_transport.socket, "create_connection", return_value=fake_sock
+        ), patch.object(
+            ios_transport.UsbmuxClient,
+            "list_usb_devices",
+            return_value=[{"udid": "00008101-000575CE26600010", "device_id": 10}],
+        ):
+            mon.start()
+            self.assertTrue(mon.wait_ready(timeout=1.5))
+            # Wait briefly for stream frames to be processed
+            deadline = ios_transport.time.monotonic() + 1.5
+            while ios_transport.time.monotonic() < deadline:
+                if mon.get_usb_udids() == ["00008101-000575CE26600021"]:
+                    break
+                ios_transport.time.sleep(0.02)
+            udids = mon.get_usb_udids()
+            dev_id = mon.get_device_id("00008101-000575CE26600021")
+            health = mon.health_status()
+            mon.stop(timeout=1.0)
+
+        self.assertEqual(["00008101-000575CE26600021"], udids)
+        self.assertEqual(21, dev_id)
+        self.assertTrue(health["connected"])
+        self.assertEqual(0, health["consecutive_failures"])
+
+    def test_pmd3_bridge_reuses_shared_event_loop_and_isolates_dedicated_loop(self):
+        import asyncio
+
+        async def _get_loop_id():
+            return id(asyncio.get_running_loop())
+
+        id1 = ios_transport.Pmd3Bridge._run_coro(_get_loop_id(), timeout=2.0)
+        id2 = ios_transport.Pmd3Bridge._run_coro(_get_loop_id(), timeout=2.0)
+        id_ded = ios_transport.Pmd3Bridge._run_coro(
+            _get_loop_id(), timeout=2.0, dedicated_loop=True
+        )
+        self.assertEqual(id1, id2)
+        self.assertNotEqual(id1, id_ded)
+        ios_transport.Pmd3Bridge.shutdown_shared_loop(timeout=1.0)
+
+    def test_poll_once_uses_usbmux_monitor_and_alerts_on_service_outage(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        logs = []
+        app = types.SimpleNamespace(
+            operations=OperationRegistry(),
+            reboot_tracker=RebootTracker(),
+            usbmux_monitor=Mock(get_usb_udids=Mock(return_value=None)),
+            log=lambda target, msg, is_err=False, is_warn=False: logs.append((target, msg, is_err)),
+            _queue_poll_sync=Mock(),
+            _build_info=Mock(return_value={"name": "iPhone", "ios": "26.6.1", "trusted": True}),
+        )
+        info_cache = {}
+        ios_retry_ts = {}
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            with patch.object(BB_RB, "poll_connected_udids", return_value=None):
+                self.assertFalse(BB_RB.App._poll_once(app, ex, info_cache, ios_retry_ts))
+                self.assertFalse(BB_RB.App._poll_once(app, ex, info_cache, ios_retry_ts))
+                self.assertEqual(0, len(logs))
+                self.assertFalse(BB_RB.App._poll_once(app, ex, info_cache, ios_retry_ts))
+                self.assertEqual(1, len(logs))
+                self.assertIn("Apple Mobile Device Service", logs[0][1])
+
+            # Service recovers via monitor without invoking poll_connected_udids
+            app.usbmux_monitor.get_usb_udids.return_value = []
+            with patch.object(BB_RB, "poll_connected_udids") as poll_fallback:
+                self.assertTrue(BB_RB.App._poll_once(app, ex, info_cache, ios_retry_ts))
+            poll_fallback.assert_not_called()
+            self.assertTrue(any("khôi phục" in m for _, m, _ in logs))
 
 
 if __name__ == "__main__":
