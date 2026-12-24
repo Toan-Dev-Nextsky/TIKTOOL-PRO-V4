@@ -35,6 +35,7 @@ from tiktool_core import (
     normalize_url as core_normalize_url,
     redact_log,
     restore_star_rating,
+    validate_and_load_backup_info,
     validate_backup,
 )
 from ios_transport import (
@@ -470,14 +471,59 @@ def _needs_safari_mode(url):
     u = (url or "").lower()
     return ".fun" in u
 
-def _read_webclip_icon(path):
+_WEBCLIP_ICON_CACHE = {}
+_WEBCLIP_ICON_LOCK = threading.Lock()
+WEBCLIP_ICON_MAX_PX = 180
+WEBCLIP_ICON_SHRINK_THRESHOLD = 32 * 1024
+
+def _shrink_webclip_png_bytes(raw_bytes, max_px=WEBCLIP_ICON_MAX_PX):
+    """Thu gọn icon PNG WebClip lớn (>32KB / >180px) về chuẩn 180x180 @3x của SpringBoard."""
+    if not raw_bytes or len(raw_bytes) <= WEBCLIP_ICON_SHRINK_THRESHOLD:
+        return raw_bytes
     try:
-        if path and os.path.isfile(path):
-            with open(path, "rb") as f:
-                return f.read()
-    except OSError:
+        import io as _io
+        from PIL import Image
+        with Image.open(_io.BytesIO(raw_bytes)) as img:
+            w, h = img.size
+            if w > max_px or h > max_px:
+                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+                img = img.copy()
+                img.thumbnail((max_px, max_px), resample)
+            elif img.mode not in ("RGB", "RGBA", "P"):
+                img = img.convert("RGBA")
+            out = _io.BytesIO()
+            img.save(out, format="PNG", optimize=True)
+            shrunk = out.getvalue()
+            if shrunk and len(shrunk) < len(raw_bytes):
+                return shrunk
+    except Exception:
         pass
-    return b""
+    return raw_bytes
+
+def _read_webclip_icon(path):
+    if not path:
+        return b""
+    try:
+        abs_p = os.path.abspath(path)
+        st = os.stat(abs_p)
+    except OSError:
+        return b""
+    cache_key = (os.path.normcase(abs_p), st.st_mtime_ns, st.st_size)
+    with _WEBCLIP_ICON_LOCK:
+        cached = _WEBCLIP_ICON_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        with open(abs_p, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return b""
+    optimized = _shrink_webclip_png_bytes(raw)
+    with _WEBCLIP_ICON_LOCK:
+        if len(_WEBCLIP_ICON_CACHE) >= 32:
+            _WEBCLIP_ICON_CACHE.clear()
+        _WEBCLIP_ICON_CACHE[cache_key] = optimized
+    return optimized
 
 def _pick_webclip_icon_path(label, url):
     t = (label or "").lower()
@@ -682,12 +728,20 @@ def get_device_storage_usage(u):
     }
 
 def pair_validate(udid, log_fn):
+    if udid in TRUSTED_CACHE:
+        has_rec = UsbmuxClient.has_pair_record(udid, timeout=0.4)
+        if has_rec is True:
+            return True
+        if has_rec is False:
+            TRUSTED_CACHE.discard(udid)
     code, lines1 = run_stream(["idevicepair", "-u", udid, "validate"], on_line=lambda s, **_: log_fn(s))
     if code == 0:
+        TRUSTED_CACHE.add(udid)
         return True
     with PAIR_LOCK:
         code2, lines2 = run_stream(["idevicepair", "-u", udid, "pair"], on_line=lambda s, **_: log_fn(s))
         if code2 == 0:
+            TRUSTED_CACHE.add(udid)
             return True
         combined = "\n".join((lines1 or []) + (lines2 or []))
         if Pmd3Bridge.is_available() and (which_tool("idevicepair") is None or is_tls_or_lockdown_error(combined)):
@@ -695,46 +749,69 @@ def pair_validate(udid, log_fn):
             ok, msg = Pmd3Bridge.check_or_pair_trust(udid, attempt_pair=True, timeout=10.0)
             if msg:
                 log_fn(msg)
+            if ok:
+                TRUSTED_CACHE.add(udid)
             return ok
         return False
+
+def _is_pair_or_trust_failure(lines):
+    joined = "\n".join(lines or ()).lower()
+    return any(
+        tok in joined
+        for tok in (
+            "invalidhostid",
+            "could not validate pairing",
+            "pairingdialogresponsepending",
+            "passwordprotected",
+            "user denied pairing",
+            "not trusted",
+            "error code -19",
+        )
+    )
 
 # ================== PRO RESTORE CORE HELPERS ==================
 def verify_backup_layout(folder):
     ok, errors = validate_backup(folder)
     return [] if ok else errors
 
+def _format_parsed_backup_info(folder_path, pl):
+    v = pl.get("Product Version") or "0.0"
+    lb = pl.get("Last Backup Date")
+    last_dt = lb if isinstance(lb, datetime) else None
+    return {
+        "path": folder_path,
+        "folder_name": os.path.basename(folder_path),
+        "udid": pl.get("UniqueDeviceID") or "UNKNOWN",
+        "ios_str": str(v),
+        "ios_t": parse_ios_ver(v),
+        "last_dt": last_dt,
+    }
+
 def read_backup_info(folder_path):
     info_plist = os.path.join(folder_path, "Info.plist")
     if not os.path.exists(info_plist): return None
     try:
         with open(info_plist, "rb") as f: pl = plistlib.load(f)
-        v = pl.get("Product Version") or "0.0"
-        lb = pl.get("Last Backup Date")
-        last_dt = lb if isinstance(lb, datetime) else None
-        return {
-            "path": folder_path,
-            "folder_name": os.path.basename(folder_path),
-            "udid": pl.get("UniqueDeviceID") or "UNKNOWN",
-            "ios_str": str(v),
-            "ios_t": parse_ios_ver(v),
-            "last_dt": last_dt
-        }
+        if not isinstance(pl, dict):
+            return None
+        return _format_parsed_backup_info(folder_path, pl)
     except Exception: return None
 
 def list_valid_backups(parent_dir):
     out = []
     try:
-        subs = [
-            d for d in os.listdir(parent_dir)
-            if d != ".tiktool_work" and os.path.isdir(os.path.join(parent_dir, d))
-        ]
-    except Exception: subs = []
-    for d in subs:
-        full = os.path.join(parent_dir, d)
-        if not verify_backup_layout(full):
-            b_info = read_backup_info(full)
-            if b_info:
-                out.append(b_info)
+        with os.scandir(parent_dir) as it:
+            entries = [
+                entry.path
+                for entry in it
+                if entry.name != ".tiktool_work" and entry.is_dir()
+            ]
+    except Exception:
+        entries = []
+    for full in entries:
+        ok, _errs, _raw, info = validate_and_load_backup_info(full)
+        if ok and info is not None:
+            out.append(_format_parsed_backup_info(full, info))
     out.sort(key=backup_sort_key)
     return out
 
@@ -5921,6 +5998,8 @@ class App(tk.Tk):
                     uninstall_app_any(udid, BIDS_TIKTOK_PRO, "TikTok Pro", row, lambda s, is_err=False: self.log(udid, s, is_err=is_err))
                 return True
 
+            if rc != 0 and _is_pair_or_trust_failure(bk_lines):
+                TRUSTED_CACHE.discard(udid)
             if row: row.push_step("Lỗi Backup")
             return False
         finally:
@@ -6169,9 +6248,12 @@ class App(tk.Tk):
                 except Exception as e:
                     self.log(target_udid, f"⚠️ Không nhúng được Web App vào phôi (vẫn tiếp tục Restore): {e}", is_warn=True)
 
+            # Chạy cho cả iOS 26 lẫn iOS 27+: dọn sạch /iTunesRestore/RestoreApplications.plist tồn dư
+            # (từ 3uTools / bản cũ chưa có --skip-apps) để iOS 26 không bị icon tối màu "Đang tải..."
+            # và iOS 27+ không bị ẩn mất icon TikTok (~0.28s song song).
             try:
                 if clear_stale_restore_applications_plist(target_udid):
-                    self.log(target_udid, "🧹 Đã dọn /iTunesRestore/RestoreApplications.plist tồn dư (chống mất icon TikTok iOS 27).")
+                    self.log(target_udid, "🧹 Đã dọn /iTunesRestore/RestoreApplications.plist tồn dư (chống lỗi icon Đang tải / ẩn icon TikTok).")
             except Exception as e:
                 self.log(target_udid, f"⚠️ Không dọn được RestoreApplications.plist qua AFC (vẫn tiếp tục Restore): {e}", is_warn=True)
 
@@ -6348,6 +6430,8 @@ class App(tk.Tk):
                     )
 
             else:
+                if _is_pair_or_trust_failure(last_lines):
+                    TRUSTED_CACHE.discard(target_udid)
                 if row: row.push_step(f"Restore lỗi (exit {rc})")
                 for line in last_lines[-10:]:
                     self.log(target_udid, line, is_err=True)

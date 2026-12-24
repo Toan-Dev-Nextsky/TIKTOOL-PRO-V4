@@ -898,7 +898,7 @@ class HourlyRestoreUiTests(unittest.TestCase):
             restore_done_count=8,
             daily_restore_date="2026-09-08",
             daily_restore_count=212,
-            hourly_restore_stats=HourlyRestoreStats("2026-09-08", {"10": 110}),
+            hourly_restore_stats=HourlyRestoreStats("2026-09-08", {"10": 150}),
             lbl_stat_hour_window=Label(),
             lbl_stat_hour_count=Label(),
             lbl_stat_hour_rating=Label(),
@@ -911,7 +911,7 @@ class HourlyRestoreUiTests(unittest.TestCase):
             BB_RB.App._update_restore_counter(app)
 
         self.assertEqual("10:00–10:59", app.lbl_stat_hour_window.values["text"])
-        self.assertEqual("110 máy", app.lbl_stat_hour_count.values["text"])
+        self.assertEqual("150 máy", app.lbl_stat_hour_count.values["text"])
         self.assertEqual("★★★", app.lbl_stat_hour_rating.values["text"])
         self.assertEqual("☆☆", app.lbl_stat_hour_rating_empty.values["text"])
         self.assertEqual("212", app.lbl_stat_daily_restore_value.values["text"])

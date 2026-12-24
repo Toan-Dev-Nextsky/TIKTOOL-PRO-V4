@@ -154,23 +154,27 @@ class IosTransportTests(unittest.TestCase):
 
     def test_pair_validate_falls_back_to_pmd3_on_tls_error(self):
         logs = []
-        with patch.object(
-            BB_RB,
-            "run_stream",
-            side_effect=[
-                (1, ["ERROR: Could not connect to lockdownd, error code -5"]),
-                (1, ["ERROR: SSL handshake failed"]),
-            ],
-        ), patch.object(BB_RB.Pmd3Bridge, "is_available", return_value=True), patch.object(
-            BB_RB.Pmd3Bridge,
-            "check_or_pair_trust",
-            return_value=(True, "SUCCESS: Paired (pmd3)"),
-        ) as pmd_pair:
-            ok = BB_RB.pair_validate("u1", logs.append)
+        BB_RB.TRUSTED_CACHE.discard("u1")
+        try:
+            with patch.object(
+                BB_RB,
+                "run_stream",
+                side_effect=[
+                    (1, ["ERROR: Could not connect to lockdownd, error code -5"]),
+                    (1, ["ERROR: SSL handshake failed"]),
+                ],
+            ), patch.object(BB_RB.Pmd3Bridge, "is_available", return_value=True), patch.object(
+                BB_RB.Pmd3Bridge,
+                "check_or_pair_trust",
+                return_value=(True, "SUCCESS: Paired (pmd3)"),
+            ) as pmd_pair:
+                ok = BB_RB.pair_validate("u1", logs.append)
 
-        self.assertTrue(ok)
-        pmd_pair.assert_called_once_with("u1", attempt_pair=True, timeout=10.0)
-        self.assertTrue(any("FALLBACK pmd3" in m for m in logs))
+            self.assertTrue(ok)
+            pmd_pair.assert_called_once_with("u1", attempt_pair=True, timeout=10.0)
+            self.assertTrue(any("FALLBACK pmd3" in m for m in logs))
+        finally:
+            BB_RB.TRUSTED_CACHE.discard("u1")
 
     def test_reboot_and_shutdown_fall_back_to_pmd3_when_diagnostics_fails(self):
         app = make_worker_app()
@@ -440,6 +444,91 @@ class IosTransportTests(unittest.TestCase):
                 self.assertTrue(BB_RB.App._poll_once(app, ex, info_cache, ios_retry_ts))
             poll_fallback.assert_not_called()
             self.assertTrue(any("khôi phục" in m for _, m, _ in logs))
+
+    def test_pair_validate_fast_path_skips_subprocess_when_trusted_and_paired(self):
+        udid = "00008101-FASTPAIR00000001"
+        BB_RB.TRUSTED_CACHE.add(udid)
+        try:
+            with patch.object(BB_RB.UsbmuxClient, "has_pair_record", return_value=True), patch.object(
+                BB_RB, "run_stream"
+            ) as stream_mock:
+                self.assertTrue(BB_RB.pair_validate(udid, lambda *_a: None))
+            stream_mock.assert_not_called()
+
+            # Missing pair record evicts TRUSTED_CACHE and falls back to CLI validation
+            with patch.object(BB_RB.UsbmuxClient, "has_pair_record", return_value=False), patch.object(
+                BB_RB, "run_stream", return_value=(0, ["SUCCESS: Validated pairing"])
+            ) as stream_mock2:
+                self.assertTrue(BB_RB.pair_validate(udid, lambda *_a: None))
+            stream_mock2.assert_called_once()
+        finally:
+            BB_RB.TRUSTED_CACHE.discard(udid)
+
+    def test_restore_worker_runs_afc_cleanup_on_both_ios26_and_ios27(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp, "A")
+            dest = Path(temp, "B")
+            source.mkdir()
+            bk26 = make_backup(source, name="1_ios26")
+            bk27 = make_backup(source, name="2_ios27")
+
+            app = make_worker_app()
+            app.reboot_tracker = RebootTracker()
+            app.operations = OperationRegistry()
+            app._post_ui = lambda *_a: None
+            app._count_restore_done = lambda: None
+            app.auto_activate_queue = []
+            app._start_auto_activate_batch_if_ready = Mock()
+            app._queue_auto_activate = Mock()
+
+            card26 = Mock()
+            card26.info = {"ios": "26.6.1", "ios_t": (26, 6, 1), "trusted": True}
+            card27 = Mock()
+            card27.info = {"ios": "27.0", "ios_t": (27, 0, 0), "trusted": True}
+            app.rows["u26"] = card26
+            app.rows["u27"] = card27
+
+            app.operations.begin("u26", "restore")
+            with patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
+                BB_RB, "clear_stale_restore_applications_plist", return_value=False
+            ) as afc_mock, patch.object(
+                BB_RB, "run_stream", return_value=(0, ["Restore Successful."])
+            ), patch.object(BB_RB.threading, "Thread"):
+                BB_RB.App._restore_worker(app, "u26", bk26, str(dest), operation_reserved=True)
+            afc_mock.assert_called_once_with("u26")
+
+            app.operations.begin("u27", "restore")
+            with patch.object(BB_RB, "pair_validate", return_value=True), patch.object(
+                BB_RB, "clear_stale_restore_applications_plist", return_value=True
+            ) as afc_mock2, patch.object(
+                BB_RB, "run_stream", return_value=(0, ["Restore Successful."])
+            ), patch.object(BB_RB.threading, "Thread"):
+                BB_RB.App._restore_worker(app, "u27", bk27, str(dest), operation_reserved=True)
+            afc_mock2.assert_called_once_with("u27")
+
+    def test_read_webclip_icon_shrinks_large_png_and_caches_in_memory(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        with tempfile.TemporaryDirectory() as temp:
+            big_png = Path(temp, "big.png")
+            img = Image.effect_mandelbrot((512, 512), (-3, -2.5, 2, 2.5), 64).convert("RGBA")
+            img.save(big_png, format="PNG", compress_level=0)
+            raw_size = big_png.stat().st_size
+            self.assertGreater(raw_size, BB_RB.WEBCLIP_ICON_SHRINK_THRESHOLD)
+
+            shrunk = BB_RB._read_webclip_icon(str(big_png))
+            self.assertTrue(shrunk.startswith(b"\x89PNG"))
+            self.assertLess(len(shrunk), raw_size)
+            import io as _io
+            with Image.open(_io.BytesIO(shrunk)) as out_img:
+                self.assertLessEqual(max(out_img.size), BB_RB.WEBCLIP_ICON_MAX_PX)
+
+            # Second read hits in-memory cache without re-opening disk file
+            with patch("builtins.open", side_effect=AssertionError("should hit RAM cache")):
+                cached = BB_RB._read_webclip_icon(str(big_png))
+            self.assertEqual(shrunk, cached)
 
 
 if __name__ == "__main__":

@@ -589,11 +589,11 @@ def _is_inside(path: str, parent: str) -> bool:
         return False
 
 
-def validate_backup(path: str) -> tuple[bool, list[str]]:
-    """Validate an iOS backup without creating or modifying any file."""
+def validate_and_load_backup_info(path: str) -> tuple[bool, list[str], bytes, dict | None]:
+    """Validate an iOS backup and return its raw + parsed Info.plist in a single pass."""
     backup = os.path.realpath(os.path.abspath(path))
     if not os.path.isdir(backup):
-        return False, [f"Backup directory does not exist: {path}"]
+        return False, [f"Backup directory does not exist: {path}"], b"", None
 
     errors = [
         f"Missing {name}"
@@ -601,29 +601,35 @@ def validate_backup(path: str) -> tuple[bool, list[str]]:
         if not os.path.isfile(os.path.join(backup, name))
     ]
     if errors:
-        return False, errors
+        return False, errors, b"", None
 
     try:
         with open(os.path.join(backup, "Status.plist"), "rb") as stream:
             status = plistlib.load(stream)
     except (OSError, plistlib.InvalidFileException, ValueError, TypeError) as exc:
-        return False, [f"Invalid Status.plist: {exc}"]
+        return False, [f"Invalid Status.plist: {exc}"], b"", None
 
     if not isinstance(status, dict) or str(status.get("SnapshotState", "")).strip().lower() != "finished":
-        return False, ["Status.plist snapshot is not finished"]
+        return False, ["Status.plist snapshot is not finished"], b"", None
 
     info_path = os.path.join(backup, "Info.plist")
     try:
         with open(info_path, "rb") as stream:
             raw_info = stream.read()
         if not raw_info or not raw_info.strip(b"\x00"):
-            return False, ["Invalid Info.plist: file is empty or zero-filled"]
+            return False, ["Invalid Info.plist: file is empty or zero-filled"], b"", None
         info = plistlib.loads(raw_info)
         if not isinstance(info, dict):
-            return False, ["Invalid Info.plist: root object is not a dictionary"]
+            return False, ["Invalid Info.plist: root object is not a dictionary"], b"", None
     except (OSError, plistlib.InvalidFileException, ValueError, TypeError) as exc:
-        return False, [f"Invalid Info.plist: {exc}"]
-    return True, []
+        return False, [f"Invalid Info.plist: {exc}"], b"", None
+    return True, [], raw_info, info
+
+
+def validate_backup(path: str) -> tuple[bool, list[str]]:
+    """Validate an iOS backup without creating or modifying any file."""
+    ok, errors, _, _ = validate_and_load_backup_info(path)
+    return ok, errors
 
 
 def backup_fingerprint(path: str) -> str:
@@ -684,15 +690,11 @@ def prepare_restore_in_place(source_backup: str, target_udid: str) -> bytes:
     with a dozen iPhones starting at once.
     """
     source = _resolved_dir(source_backup)
-    valid, errors = validate_backup(source)
-    if not valid:
+    valid, errors, original, info = validate_and_load_backup_info(source)
+    if not valid or info is None:
         raise ValueError("Invalid backup: " + "; ".join(errors))
 
     info_path = os.path.join(source, "Info.plist")
-    with open(info_path, "rb") as stream:
-        original = stream.read()
-
-    info = plistlib.loads(original)
     if info.get("UniqueDeviceID") != target_udid:
         info["UniqueDeviceID"] = target_udid
         buffer = io.BytesIO()
@@ -1050,6 +1052,150 @@ def _update_icon_state(
     return istate, changed
 
 
+def _mbfile_matches_bytes(blob_bytes: object, expected_data: bytes) -> bool:
+    if not isinstance(blob_bytes, (bytes, bytearray, memoryview)):
+        return False
+    try:
+        archiver = plistlib.loads(bytes(blob_bytes))
+        objects = archiver.get("$objects")
+        if not isinstance(objects, list) or len(objects) <= 1 or not isinstance(objects[1], dict):
+            return False
+        meta = objects[1]
+        if meta.get("Size") != len(expected_data):
+            return False
+        d_uid = meta.get("Digest")
+        if not isinstance(d_uid, plistlib.UID) or not (0 <= d_uid.data < len(objects)):
+            return False
+        return objects[d_uid.data] == hashlib.sha1(expected_data).digest()
+    except Exception:
+        return False
+
+
+def _commit_and_ensure_delete_journal(conn: sqlite3.Connection) -> None:
+    conn.commit()
+    row = conn.execute("PRAGMA journal_mode").fetchone()
+    mode = str(row[0] if row else "").strip().lower()
+    if mode != "delete":
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.commit()
+
+
+def _webclips_already_injected(bk: Path, items: list[tuple[str, str]]) -> bool:
+    """Fast read-only check so repeat restores skip rewriting Manifest.db and disk."""
+    for suffix in ("-wal", "-shm"):
+        if (bk / f"Manifest.db{suffix}").exists():
+            return False
+
+    active_uuids = [WEBCLIP_SLOT_UUIDS[idx] for idx in range(len(items))]
+    unused_uuids = list(WEBCLIP_SLOT_UUIDS[len(items) :])
+
+    expected_slots: list[tuple[str, str, bytes, str, bytes]] = []
+    for idx, (label, url) in enumerate(items):
+        clip_uuid = WEBCLIP_SLOT_UUIDS[idx]
+        clip_dir_rel = f"Library/WebClips/{clip_uuid}.webclip"
+        info_rel = f"{clip_dir_rel}/Info.plist"
+        icon_rel = f"{clip_dir_rel}/icon.png"
+        info_fid = _backup_file_id("HomeDomain", info_rel)
+        icon_fid = _backup_file_id("HomeDomain", icon_rel)
+        info_fp = bk / info_fid[:2] / info_fid
+        icon_fp = bk / icon_fid[:2] / icon_fid
+        if not info_fp.is_file() or not icon_fp.is_file():
+            return False
+        try:
+            info_raw = info_fp.read_bytes()
+            pl = plistlib.loads(info_raw)
+            if not isinstance(pl, dict):
+                return False
+            if (
+                pl.get("Title") != label
+                or pl.get("URL") != url
+                or pl.get("FullScreen") is not True
+                or pl.get("ConfigurationIsManaged") is not False
+            ):
+                return False
+            icon_raw = icon_fp.read_bytes()
+        except Exception:
+            return False
+        expected_slots.append(
+            (_backup_file_id("HomeDomain", clip_dir_rel), info_fid, info_raw, icon_fid, icon_raw)
+        )
+
+    for stale_uuid in unused_uuids:
+        stale_dir = f"Library/WebClips/{stale_uuid}.webclip"
+        for sub in ("Info.plist", "icon.png"):
+            stale_fid = _backup_file_id("HomeDomain", f"{stale_dir}/{sub}")
+            if (bk / stale_fid[:2] / stale_fid).exists():
+                return False
+
+    manifest_db = bk / "Manifest.db"
+    try:
+        conn = sqlite3.connect(f"file:{manifest_db.as_posix()}?mode=ro", uri=True)
+    except Exception:
+        try:
+            conn = sqlite3.connect(str(manifest_db))
+        except Exception:
+            return False
+
+    try:
+        wc_parent_fid = _backup_file_id("HomeDomain", "Library/WebClips")
+        parent_row = conn.execute(
+            "SELECT flags FROM Files WHERE fileID = ? AND domain = 'HomeDomain'",
+            (wc_parent_fid,),
+        ).fetchone()
+        if not parent_row or parent_row[0] != 2:
+            return False
+
+        for dir_fid, info_fid, info_raw, icon_fid, icon_raw in expected_slots:
+            dir_row = conn.execute(
+                "SELECT flags FROM Files WHERE fileID = ? AND domain = 'HomeDomain'",
+                (dir_fid,),
+            ).fetchone()
+            if not dir_row or dir_row[0] != 2:
+                return False
+            info_row = conn.execute(
+                "SELECT flags, file FROM Files WHERE fileID = ? AND domain = 'HomeDomain'",
+                (info_fid,),
+            ).fetchone()
+            if not info_row or info_row[0] != 1 or not _mbfile_matches_bytes(info_row[1], info_raw):
+                return False
+            icon_row = conn.execute(
+                "SELECT flags, file FROM Files WHERE fileID = ? AND domain = 'HomeDomain'",
+                (icon_fid,),
+            ).fetchone()
+            if not icon_row or icon_row[0] != 1 or not _mbfile_matches_bytes(icon_row[1], icon_raw):
+                return False
+
+        for stale_uuid in unused_uuids:
+            prefix = f"Library/WebClips/{stale_uuid}.webclip"
+            stale_in_db = conn.execute(
+                "SELECT 1 FROM Files WHERE domain = 'HomeDomain' AND (relativePath = ? OR relativePath LIKE ?) LIMIT 1",
+                (prefix, f"{prefix}/%"),
+            ).fetchone()
+            if stale_in_db:
+                return False
+
+        istate_row = conn.execute(
+            "SELECT fileID, file FROM Files WHERE domain = 'HomeDomain' AND relativePath = 'Library/SpringBoard/IconState.plist'",
+        ).fetchone()
+        if istate_row:
+            istate_fid, istate_blob = istate_row
+            istate_fp = bk / istate_fid[:2] / istate_fid
+            if istate_fp.is_file():
+                istate_raw = istate_fp.read_bytes()
+                if not _mbfile_matches_bytes(istate_blob, istate_raw):
+                    return False
+                istate_obj = plistlib.loads(istate_raw)
+                _, would_change = _update_icon_state(istate_obj, list(active_uuids), unused_uuids)
+                if would_change:
+                    return False
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+    return True
+
+
 def inject_webclips_into_backup(
     backup_dir: str | Path,
     webclips,
@@ -1072,6 +1218,9 @@ def inject_webclips_into_backup(
     manifest_db = bk / "Manifest.db"
     if not manifest_db.is_file():
         raise FileNotFoundError(f"Thiếu Manifest.db trong {bk}")
+
+    if _webclips_already_injected(bk, items):
+        return items
 
     now_ts = int(time.time())
     conn = sqlite3.connect(str(manifest_db))
@@ -1201,9 +1350,7 @@ def inject_webclips_into_backup(
                 except Exception:
                     pass
 
-        conn.commit()
-        conn.execute("PRAGMA journal_mode=DELETE")
-        conn.commit()
+        _commit_and_ensure_delete_journal(conn)
     finally:
         conn.close()
 
@@ -1287,9 +1434,7 @@ def ensure_auto_ota_disabled_in_backup(backup_dir: str | Path) -> bool:
             )
         )
         _upsert_manifest_row(conn, su_fid, "HomeDomain", SOFTWARE_UPDATE_PREF_REL, 1, blob)
-        conn.commit()
-        conn.execute("PRAGMA journal_mode=DELETE")
-        conn.commit()
+        _commit_and_ensure_delete_journal(conn)
     finally:
         conn.close()
 

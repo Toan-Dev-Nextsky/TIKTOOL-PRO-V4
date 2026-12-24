@@ -676,6 +676,48 @@ class ProcessRunnerTests(unittest.TestCase):
             self.assertFalse(ensure_auto_ota_disabled_in_backup(bk))
             self.assertEqual(mtime_before, su_fp.stat().st_mtime_ns)
 
+    def test_inject_webclips_into_backup_skips_disk_writes_when_already_up_to_date(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bk = Path(make_backup(tmpdir, name="1_idempotent", udid="UDID-IDEM"))
+            (bk / "Manifest.db").unlink(missing_ok=True)
+            conn = sqlite3.connect(str(bk / "Manifest.db"))
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB)"
+                )
+                istate_rel = "Library/SpringBoard/IconState.plist"
+                istate_fid = hashlib.sha1(f"HomeDomain-{istate_rel}".encode("utf-8")).hexdigest()
+                istate_bytes = plistlib.dumps(
+                    {"iconLists": [["com.apple.weather", "com.ss.iphone.ugc.tiktok.lite"]]},
+                    fmt=plistlib.FMT_BINARY,
+                )
+                (bk / istate_fid[:2]).mkdir(parents=True, exist_ok=True)
+                (bk / istate_fid[:2] / istate_fid).write_bytes(istate_bytes)
+                conn.execute(
+                    "INSERT OR REPLACE INTO Files (fileID, domain, relativePath, flags, file) VALUES (?, ?, ?, ?, ?)",
+                    (istate_fid, "HomeDomain", istate_rel, 1, sqlite3.Binary(b"placeholder")),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            clips = [("LINKM.SITE", "https://linkm.site/"), ("SMS.GHICHU.DEV", "https://sms.ghichu.dev/")]
+            self.assertEqual(clips, inject_webclips_into_backup(bk, clips))
+
+            # Repeat call with identical clips must short-circuit with zero blob writes
+            with patch("tiktool_core._write_backup_blob") as write_mock:
+                again = inject_webclips_into_backup(bk, clips)
+            self.assertEqual(clips, again)
+            write_mock.assert_not_called()
+
+            # Changing URL must bypass fast-path and rewrite Info.plist + Manifest.db
+            changed = [("LINKM.SITE", "https://new-linkm.site/"), ("SMS.GHICHU.DEV", "https://sms.ghichu.dev/")]
+            self.assertEqual(changed, inject_webclips_into_backup(bk, changed))
+            info_rel = f"Library/WebClips/{WEBCLIP_SLOT_UUIDS[0]}.webclip/Info.plist"
+            info_fid = hashlib.sha1(f"HomeDomain-{info_rel}".encode("utf-8")).hexdigest()
+            pl = plistlib.loads((bk / info_fid[:2] / info_fid).read_bytes())
+            self.assertEqual("https://new-linkm.site/", pl["URL"])
+
 
 if __name__ == "__main__":
     unittest.main()
