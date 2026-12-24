@@ -4338,11 +4338,11 @@ class App(tk.Tk):
             "Sản lượng Restore theo giờ",
             f"KẾT QUẢ HÔM NAY\n\n{history}\n\n"
             "GIẢI THÍCH SỐ SAO\n"
-            "★☆☆☆☆  Dưới 100 máy/giờ  •  Chưa đạt\n"
-            "★★☆☆☆  100–109 máy/giờ  •  Đạt\n"
-            "★★★☆☆  110–119 máy/giờ  •  Khá\n"
-            "★★★★☆  120–129 máy/giờ  •  Tốt\n"
-            "★★★★★  130–134: Rất tốt  •  Từ 135: Xuất sắc",
+            "★☆☆☆☆  Dưới 130 máy/giờ  •  Chưa đạt\n"
+            "★★☆☆☆  130–149 máy/giờ  •  Đạt\n"
+            "★★★☆☆  150–169 máy/giờ  •  Khá\n"
+            "★★★★☆  170–189 máy/giờ  •  Tốt\n"
+            "★★★★★  190–209: Rất tốt  •  Từ 210: Xuất sắc",
         )
 
     def _save_daily_restore_stats(self):

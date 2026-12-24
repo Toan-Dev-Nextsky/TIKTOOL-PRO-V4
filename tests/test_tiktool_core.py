@@ -307,17 +307,17 @@ class HourlyRestoreStatsTests(unittest.TestCase):
         """Catches boundary mistakes that assign a production count to the wrong tier."""
         cases = (
             (0, "Chưa đạt"),
-            (99, "Chưa đạt"),
-            (100, "Đạt"),
-            (109, "Đạt"),
-            (110, "Khá"),
-            (119, "Khá"),
-            (120, "Tốt"),
-            (129, "Tốt"),
-            (130, "Rất tốt"),
-            (134, "Rất tốt"),
-            (135, "Xuất sắc"),
-            (200, "Xuất sắc"),
+            (129, "Chưa đạt"),
+            (130, "Đạt"),
+            (149, "Đạt"),
+            (150, "Khá"),
+            (169, "Khá"),
+            (170, "Tốt"),
+            (189, "Tốt"),
+            (190, "Rất tốt"),
+            (209, "Rất tốt"),
+            (210, "Xuất sắc"),
+            (280, "Xuất sắc"),
         )
 
         for count, expected in cases:
@@ -328,15 +328,15 @@ class HourlyRestoreStatsTests(unittest.TestCase):
         """Catches the compact UI showing a harsh text label or the wrong star tier."""
         cases = (
             (0, "★☆☆☆☆"),
-            (99, "★☆☆☆☆"),
-            (100, "★★☆☆☆"),
-            (109, "★★☆☆☆"),
-            (110, "★★★☆☆"),
-            (119, "★★★☆☆"),
-            (120, "★★★★☆"),
-            (129, "★★★★☆"),
-            (130, "★★★★★"),
-            (135, "★★★★★"),
+            (129, "★☆☆☆☆"),
+            (130, "★★☆☆☆"),
+            (149, "★★☆☆☆"),
+            (150, "★★★☆☆"),
+            (169, "★★★☆☆"),
+            (170, "★★★★☆"),
+            (189, "★★★★☆"),
+            (190, "★★★★★"),
+            (210, "★★★★★"),
         )
 
         for count, expected in cases:
@@ -364,12 +364,12 @@ class HourlyRestoreStatsTests(unittest.TestCase):
 
     def test_history_lists_completed_hour_buckets_in_time_order(self):
         """Catches saved hourly results being inaccessible or sorted lexicographically wrong."""
-        history = format_hourly_restore_history({"14": 135, "09": 90, "10": 100})
+        history = format_hourly_restore_history({"14": 210, "09": 120, "10": 130})
 
         self.assertEqual(
-            "09:00–09:59  •  90 máy  •  CHƯA ĐẠT\n"
-            "10:00–10:59  •  100 máy  •  ĐẠT\n"
-            "14:00–14:59  •  135 máy  •  XUẤT SẮC",
+            "09:00–09:59  •  120 máy  •  CHƯA ĐẠT\n"
+            "10:00–10:59  •  130 máy  •  ĐẠT\n"
+            "14:00–14:59  •  210 máy  •  XUẤT SẮC",
             history,
         )
 

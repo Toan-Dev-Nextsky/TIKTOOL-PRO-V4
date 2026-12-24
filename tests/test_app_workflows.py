@@ -932,7 +932,7 @@ class HourlyRestoreUiTests(unittest.TestCase):
         """Catches retained hourly buckets having no user-visible comparison view."""
         app = types.SimpleNamespace(
             hourly_restore_stats=HourlyRestoreStats(
-                "2026-09-08", {"09": 90, "10": 135}
+                "2026-09-08", {"09": 120, "10": 210}
             )
         )
 
@@ -940,11 +940,11 @@ class HourlyRestoreUiTests(unittest.TestCase):
             BB_RB.App._show_hourly_restore_history(app)
 
         message = shown.call_args.args[1]
-        self.assertIn("09:00–09:59  •  90 máy  •  CHƯA ĐẠT", message)
-        self.assertIn("10:00–10:59  •  135 máy  •  XUẤT SẮC", message)
-        self.assertIn("★☆☆☆☆  Dưới 100 máy/giờ  •  Chưa đạt", message)
-        self.assertIn("★★☆☆☆  100–109 máy/giờ  •  Đạt", message)
-        self.assertIn("★★★★★  130–134: Rất tốt  •  Từ 135: Xuất sắc", message)
+        self.assertIn("09:00–09:59  •  120 máy  •  CHƯA ĐẠT", message)
+        self.assertIn("10:00–10:59  •  210 máy  •  XUẤT SẮC", message)
+        self.assertIn("★☆☆☆☆  Dưới 130 máy/giờ  •  Chưa đạt", message)
+        self.assertIn("★★☆☆☆  130–149 máy/giờ  •  Đạt", message)
+        self.assertIn("★★★★★  190–209: Rất tốt  •  Từ 210: Xuất sắc", message)
 
 
 class PipelineTruthTests(unittest.TestCase):

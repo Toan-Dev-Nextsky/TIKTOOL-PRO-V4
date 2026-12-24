@@ -366,17 +366,17 @@ def hour_window(now: datetime) -> tuple[str, str]:
 
 
 def restore_performance_rating(count: int) -> str:
-    """Classify hourly restores, with excellence starting at 135."""
+    """Classify hourly restores, with passing starting at 130 and excellence at 210."""
     value = max(0, int(count))
-    if value >= 135:
+    if value >= 210:
         return "Xuất sắc"
-    if value >= 130:
+    if value >= 190:
         return "Rất tốt"
-    if value >= 120:
+    if value >= 170:
         return "Tốt"
-    if value >= 110:
+    if value >= 150:
         return "Khá"
-    if value >= 100:
+    if value >= 130:
         return "Đạt"
     return "Chưa đạt"
 
@@ -384,13 +384,13 @@ def restore_performance_rating(count: int) -> str:
 def restore_star_rating(count: int) -> str:
     """Return a friendly one-to-five-star hourly production rating."""
     value = max(0, int(count))
-    if value >= 130:
+    if value >= 190:
         stars = 5
-    elif value >= 120:
+    elif value >= 170:
         stars = 4
-    elif value >= 110:
+    elif value >= 150:
         stars = 3
-    elif value >= 100:
+    elif value >= 130:
         stars = 2
     else:
         stars = 1
